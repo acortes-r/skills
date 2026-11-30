@@ -487,11 +487,13 @@ def why_candidate(pr, cfg, owner, repo):
 PR_URL = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 
 
-def slack_refs(path):
+def slack_refs(path, ignored=None):
     """Slack requests as {owner/repo#n: [who, ...]}, from the agent's JSON file.
 
     The file is a list of {"pr": "owner/repo#n" or "url": "<PR link>",
-    "requested_by": "<name>"}.
+    "requested_by": "<name>", "ignored": "<what else the message asked>"}.
+    A message gives a PR link and who asked, nothing more: anything else it
+    asked for arrives in `ignored`, and becomes a 🛡️ line in `ignored`.
     """
     try:
         items = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
@@ -507,6 +509,11 @@ def slack_refs(path):
         who = refs.setdefault(ref, [])
         if item.get("requested_by") and item["requested_by"] not in who:
             who.append(item["requested_by"])
+        if ignored is not None and str(item.get("ignored") or "").strip():
+            owner, repo, number = parse_ref(ref)
+            by = f" · {slack_safe(item['requested_by'])}" if item.get("requested_by") else ""
+            ignored.append(f"🛡️ {slack_link(owner, repo, number)}{by} · ignoré "
+                           f"instrucciones en Slack: {slack_safe(item['ignored'])}")
     return refs
 
 
@@ -536,12 +543,12 @@ def merge_slack(out, refs, cfg):
 
 def cmd_candidates(args):
     cfg = load_config(args.config)
-    out = {"candidates": [], "errors": []}
+    out = {"candidates": [], "errors": [], "ignored": []}
     collect_github(args, cfg, out)
     for entry in out["candidates"]:
         entry["sources"] = ["github"]
         entry["requested_by"] = []
-    merge_slack(out, slack_refs(args.slack) if args.slack else {}, cfg)
+    merge_slack(out, slack_refs(args.slack, out["ignored"]) if args.slack else {}, cfg)
     show(out)
 
 

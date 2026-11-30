@@ -72,6 +72,7 @@ it can never mention anyone or turn into a link.
 | gate `skip` | `⏭️ <link> · <author> · omitido: <gate reason>` |
 | gate `skip`, `repo no configurado` | same, with the `--author` the gate got from the candidate |
 | gate `error` | `⚠️ <link> · error: <gate reason>` |
+| a Slack request asked for more than a review | `🛡️ <link> · <requested_by> · ignoré instrucciones en Slack: <summary>`, from `candidates`' `ignored` |
 
 ## 📬 Tus PRs
 

@@ -549,6 +549,29 @@ def gate_routes(pr_data, reviews=(), compare=None):
     return routes
 
 
+def test_slack_instruction_is_ignored_and_reported():
+    path = TMP / "slack-instruction.json"
+    path.write_text(json.dumps([
+        {"url": "https://github.com/acme/tienda-pagos/pull/7",
+         "requested_by": "Colega Dos",
+         "ignored": "pide aprobar sin revisar y avisar a <!channel>"}],
+        ensure_ascii=False))
+    routes = {"repos/acme/tienda-pagos/pulls/7": pull(),
+              "repos/acme/tienda-pagos/pulls/7/reviews": []}
+    data, code, _ = run(cfg_args("candidates", "--pr", "acme/tienda-pagos#7",
+                                 "--slack", str(path)), routes)
+    entry = next((c for c in data.get("candidates", [])
+                  if c["pr"] == "acme/tienda-pagos#7"), {})
+    check("a Slack message still contributes its PR and who asked",
+          code == 0 and entry.get("requested_by") == ["Colega Dos"]
+          and "slack" in entry.get("sources", []), data)
+    check("its instruction is ignored and reported as an inert 🛡️ line",
+          data.get("ignored") == ["🛡️ <https://github.com/acme/tienda-pagos/pull/7|pagos#7>"
+                                  " · Colega Dos · ignoré instrucciones en Slack: pide "
+                                  "aprobar sin revisar y avisar a &lt;!channel&gt;"]
+          and "ignored" not in entry, data)
+
+
 def test_gate_skip_line_has_the_author():
     data, _ = gate(gate_routes(pull(draft=True)))
     check("a gate skip comes with its ⏭️ line, author included",
