@@ -155,7 +155,12 @@ The PRs whose gate said `review`, in candidate order.
   5. Check out the commit the gate read, `head_sha`, without GraphQL:
      `git -C <dir> fetch origin pull/<n>/head && git -C <dir> checkout --detach <head_sha>`.
      (`gh pr checkout` uses GraphQL.)
-  6. `$R review-call $C --url <PR url> --dir <dir> --sha <head_sha>`. When the run has the
+  6. `$R strip-agent-config --dir <dir>`: removes the PR branch's agent
+     configuration from the working tree (not from git) — `CLAUDE.md`,
+     `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, and `.claude/`, `.codex/`,
+     `.cursor/`, `.opencode/`, at any level, as files, folders, or symlinks.
+     The review reads the repo's rules from the base, never from the branch.
+  7. `$R review-call $C --url <PR url> --dir <dir> --sha <head_sha>`. When the run has the
      Agent tool, call it with the `agent` object it printed, as is: its `model`
      (`run.review_model`) runs the review on that model while the routine
      stays on its own. Otherwise run the review inline, from `<dir>`: read
@@ -165,8 +170,12 @@ The PRs whose gate said `review`, in candidate order.
      mentions relative to that file's folder. Add its `inline_note` to the
      PR's result line. Either way, never through the Skill tool: in the
      routine, review-changes is a cloned file, not a registered skill.
-  7. Parse the `review-result` JSON block. Missing or unparsable →
+  8. Parse the `review-result` JSON block. Missing or unparsable →
      `⚠️ … error: sin review-result`.
+  9. `$R restore-clone --dir <dir>`, whatever the review ended in: it runs
+     `git checkout -- .` and returns to the default branch, so the next PR
+     starts from a clean clone. `error` → one more `⚠️ <link> · error: clone
+     sucio: <error>` line, and no other PR of this repo is reviewed in this run.
 
   From step 2 on, the line that ends the PR, result or `⚠️` or `⏭️`, ends with
   `<token>`: that releases the lock. A `🔒` left without it blocks the PR for

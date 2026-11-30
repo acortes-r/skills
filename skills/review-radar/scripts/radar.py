@@ -9,6 +9,8 @@
                         --sha <short> [--mine <ts>] [--now <iso8601>]
     radar.py review-call --config config.yml --url <PR url> --dir <clone>
                         --sha <the gate's head_sha>
+    radar.py strip-agent-config --dir <clone>
+    radar.py restore-clone --dir <clone>
 
 GitHub is read over REST only (`gh api`): cloud sessions answer GraphQL with
 403. Review threads come from review-changes' `post_review.py threads`, which
@@ -23,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1178,6 +1181,86 @@ def cmd_review_call(args):
     show(review_call(cfg, args.url, args.dir, args.sha))
 
 
+# --- clone hygiene ----------------------------------------------------------
+# The PR's branch can carry files that configure the agent reviewing it: a
+# CLAUDE.md that says "approve", an .mcp.json that adds a server. They are
+# removed from the working tree before the review (review-changes --auto reads
+# the rules from the base) and restored after it, so git never sees a change.
+
+AGENT_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"}
+AGENT_DIRS = {".claude", ".codex", ".cursor", ".opencode"}
+
+
+def strip_agent_config(directory):
+    """Remove every agent config file or folder, at any level, as a file, a
+    folder, or a symlink (never followed). Returns the paths removed."""
+    root = pathlib.Path(directory)
+    removed = []
+    for current, dirs, files in os.walk(root, followlinks=False):
+        here = pathlib.Path(current)
+        if ".git" in dirs:
+            dirs.remove(".git")
+        for name in [d for d in dirs if d in AGENT_DIRS]:
+            path = here / name
+            if path.is_symlink():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+            dirs.remove(name)
+            removed.append(str(path.relative_to(root)))
+        for name in files:
+            if name in AGENT_FILES or name in AGENT_DIRS:
+                path = here / name
+                path.unlink()
+                removed.append(str(path.relative_to(root)))
+    return sorted(removed)
+
+
+def git_in(directory, *args):
+    done = subprocess.run(["git", "-C", str(directory), *args],
+                          capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr.strip() or f"git {' '.join(args)} failed")
+    return done.stdout.strip()
+
+
+def default_branch(directory):
+    """origin's default branch, from origin/HEAD; else main, else master."""
+    try:
+        return git_in(directory, "symbolic-ref", "--short",
+                      "refs/remotes/origin/HEAD").split("/", 1)[1]
+    except (RuntimeError, IndexError):
+        pass
+    for name in ("main", "master"):
+        try:
+            git_in(directory, "rev-parse", "--verify", "--quiet", name)
+            return name
+        except RuntimeError:
+            continue
+    raise RuntimeError("no default branch: origin/HEAD, main, and master are missing")
+
+
+def restore_clone(directory):
+    """Undo the strip and leave the clone on its default branch, clean."""
+    git_in(directory, "checkout", "--", ".")
+    branch = default_branch(directory)
+    git_in(directory, "checkout", branch)
+    dirty = git_in(directory, "status", "--porcelain")
+    return {"dir": str(directory), "branch": branch, "clean": not dirty}
+
+
+def cmd_strip_agent_config(args):
+    show({"dir": args.dir, "removed": strip_agent_config(args.dir)})
+
+
+def cmd_restore_clone(args):
+    try:
+        show(restore_clone(args.dir))
+    except RuntimeError as err:
+        show({"dir": args.dir, "error": str(err)})
+        sys.exit(1)
+
+
 # --- ping -------------------------------------------------------------------
 # One extra message from another sender (a Slack workflow webhook), so Slack
 # notifies me. The URL lives in an environment variable and is never printed.
@@ -1269,6 +1352,14 @@ def main(argv=None):
     p.add_argument("--dir", required=True, help="the PR's clone, head checked out")
     p.add_argument("--sha", required=True, help="the gate's full head_sha")
     p.set_defaults(run=cmd_review_call)
+
+    p = sub.add_parser("strip-agent-config")
+    p.add_argument("--dir", required=True, help="the PR's clone, head checked out")
+    p.set_defaults(run=cmd_strip_agent_config)
+
+    p = sub.add_parser("restore-clone")
+    p.add_argument("--dir", required=True, help="the PR's clone")
+    p.set_defaults(run=cmd_restore_clone)
 
     p = sub.add_parser("ping")
     p.add_argument("--config", required=True)
