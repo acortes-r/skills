@@ -152,15 +152,16 @@ The PRs whose gate said `review`, in candidate order.
      which already ends with `<token>`; next PR.
   4. Find its clone: the directory in the session whose `origin` remote points
      at `github.com/<owner>/<repo>`. None → `⚠️ … error: repo no clonado`.
-  5. Check out the head without GraphQL:
-     `git -C <dir> fetch origin pull/<n>/head && git -C <dir> checkout --detach FETCH_HEAD`.
+  5. Check out the commit the gate read, `head_sha`, without GraphQL:
+     `git -C <dir> fetch origin pull/<n>/head && git -C <dir> checkout --detach <head_sha>`.
      (`gh pr checkout` uses GraphQL.)
-  6. `$R review-call $C --url <PR url> --dir <dir>`. When the run has the
+  6. `$R review-call $C --url <PR url> --dir <dir> --sha <head_sha>`. When the run has the
      Agent tool, call it with the `agent` object it printed, as is: its `model`
      (`run.review_model`) runs the review on that model while the routine
      stays on its own. Otherwise run the review inline, from `<dir>`: read
      the file at its `skill_path` (`review-changes/SKILL.md`) and follow it
-     exactly with the arguments `--auto <PR url>`, resolving every path it
+     exactly with its `arguments` (`--auto --reviewed-sha <head_sha> <PR url>`),
+     so nothing is published on a commit other than the one gated, resolving every path it
      mentions relative to that file's folder. Add its `inline_note` to the
      PR's result line. Either way, never through the Skill tool: in the
      routine, review-changes is a cloned file, not a registered skill.

@@ -8,6 +8,7 @@
     radar.py lock       --config config.yml --lines locks.json --pr owner/repo#n
                         --sha <short> [--mine <ts>] [--now <iso8601>]
     radar.py review-call --config config.yml --url <PR url> --dir <clone>
+                        --sha <the gate's head_sha>
 
 GitHub is read over REST only (`gh api`): cloud sessions answer GraphQL with
 403. Review threads come from review-changes' `post_review.py threads`, which
@@ -423,7 +424,8 @@ def pr_summary(pr, owner, repo):
             "link": slack_link(owner, repo, pr["number"]),
             "title": pr.get("title") or "", "author": login(pr.get("user")),
             "url": pr.get("html_url"),
-            "head": ((pr.get("head") or {}).get("sha") or "")[:7]}
+            "head": ((pr.get("head") or {}).get("sha") or "")[:7],
+            "head_sha": (pr.get("head") or {}).get("sha") or ""}
 
 
 _post_review = None
@@ -1137,14 +1139,20 @@ def cmd_lock(args):
 INLINE_NOTE = "(review sin subagente: modelo de la sesión)"
 
 
-def review_call(cfg, url, directory):
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def review_call(cfg, url, directory, sha):
+    """The review's call. `sha` is the head the gate read: review-changes
+    publishes nothing once the PR has moved past it."""
     skill = REVIEW_CHANGES_SKILL.resolve()
     if not skill.is_file():
         fail(f"review-changes is not installed next to review-radar: {skill} "
              "does not exist")
     model = (cfg.get("run") or {}).get("review_model")
+    arguments = f"--auto --reviewed-sha {sha} {url}"
     prompt = (f"Work from `{directory}`. Read `{skill}` and follow it exactly, "
-              f"with these arguments: `--auto {url}`. Resolve every path it "
+              f"with these arguments: `{arguments}`. Resolve every path it "
               "mentions relative to that SKILL.md's folder. Do not use the Skill "
               "tool. When it ends, reply with its final `review-result` block, "
               "verbatim, and nothing else.")
@@ -1152,7 +1160,8 @@ def review_call(cfg, url, directory):
             "prompt": prompt}
     if model:
         call["model"] = model
-    return {"agent": call, "skill_path": str(skill), "inline_note": INLINE_NOTE}
+    return {"agent": call, "skill_path": str(skill), "arguments": arguments,
+            "inline_note": INLINE_NOTE}
 
 
 def label_of_url(url):
@@ -1164,7 +1173,9 @@ def cmd_review_call(args):
     cfg = load_config(args.config)
     if not PR_URL.search(args.url):
         fail(f"--url must be a GitHub pull request URL, got {args.url!r}")
-    show(review_call(cfg, args.url, args.dir))
+    if not FULL_SHA.match(args.sha):
+        fail(f"--sha takes the gate's full head_sha, got {args.sha!r}")
+    show(review_call(cfg, args.url, args.dir, args.sha))
 
 
 # --- ping -------------------------------------------------------------------
@@ -1256,6 +1267,7 @@ def main(argv=None):
     p.add_argument("--config", required=True)
     p.add_argument("--url", required=True, help="the PR's GitHub URL")
     p.add_argument("--dir", required=True, help="the PR's clone, head checked out")
+    p.add_argument("--sha", required=True, help="the gate's full head_sha")
     p.set_defaults(run=cmd_review_call)
 
     p = sub.add_parser("ping")

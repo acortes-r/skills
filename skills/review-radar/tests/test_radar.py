@@ -62,7 +62,7 @@ my_prs:
 CFG_PATH = TMP / "config.yml"
 CFG_PATH.write_text(CONFIG)
 
-HEAD = "f00dfacecafe1234"
+HEAD = "f00dfacecafe1234" + "0" * 24
 OLD = "0ldc0mm1t5678abc"
 SINCE = "2026-03-10T09:07:00-06:00"
 NOW = "2026-03-10T10:07:30-06:00"
@@ -1375,12 +1375,13 @@ def test_ping_disabled():
 def test_review_call_passes_review_model():
     url = "https://github.com/acme/tienda-pagos/pull/7"
     data, code, calls = run(cfg_args("review-call", "--url", url,
-                                     "--dir", "/ficticio/tienda-pagos"), {})
+                                     "--dir", "/ficticio/tienda-pagos", "--sha", HEAD), {})
     agent = data.get("agent") or {}
     check("the review subagent runs on run.review_model",
           code == 0 and agent.get("model") == "opus" and not calls, data)
-    check("its prompt asks for review-changes --auto on the PR, from the clone",
-          f"`--auto {url}`" in agent.get("prompt", "")
+    check("its prompt asks for review-changes --auto on the gated head, from the clone",
+          f"`--auto --reviewed-sha {HEAD} {url}`" in agent.get("prompt", "")
+          and data.get("arguments") == f"--auto --reviewed-sha {HEAD} {url}"
           and "/ficticio/tienda-pagos" in agent["prompt"]
           and "review-result" in agent["prompt"], agent)
     check("an inline review is marked as running on the session's model",
@@ -1389,7 +1390,8 @@ def test_review_call_passes_review_model():
 
 def test_review_call_reads_review_changes_by_path():
     url = "https://github.com/acme/tienda-pagos/pull/7"
-    data, code, _ = run(cfg_args("review-call", "--url", url, "--dir", "/x"), {})
+    data, code, _ = run(cfg_args("review-call", "--url", url, "--dir", "/x",
+                                        "--sha", HEAD), {})
     prompt = (data.get("agent") or {}).get("prompt", "")
     skill = RADAR.resolve().parent.parent.parent / "review-changes" / "SKILL.md"
     check("the prompt names review-changes/SKILL.md by its absolute, existing path",
@@ -1403,12 +1405,27 @@ def test_review_call_reads_review_changes_by_path():
     err = io.StringIO()
     try:
         with contextlib.redirect_stderr(err):
-            data, code, _ = run(cfg_args("review-call", "--url", url, "--dir", "/x"), {})
+            data, code, _ = run(cfg_args("review-call", "--url", url, "--dir", "/x",
+                                        "--sha", HEAD), {})
     finally:
         mod.REVIEW_CHANGES_SKILL = original
     check("a missing review-changes/SKILL.md fails with a clear error",
           code == 1 and "no-existe" in err.getvalue()
           and "does not exist" in err.getvalue(), err.getvalue())
+
+
+def test_gate_prints_the_full_head_for_review_call():
+    data, _ = gate(gate_routes(pull()))
+    check("a review decision carries the full head_sha that review-call takes",
+          data["decision"] == "review" and data["head_sha"] == HEAD
+          and data["head"] == HEAD[:7], data)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        _, code, _ = run(cfg_args("review-call", "--url",
+                                  "https://github.com/acme/tienda-pagos/pull/7",
+                                  "--dir", "/x", "--sha", HEAD[:7]), {})
+    check("review-call refuses a short sha", code == 1 and "--sha" in err.getvalue(),
+          err.getvalue())
 
 
 def test_review_model_is_checked():
@@ -1418,7 +1435,8 @@ def test_review_model_is_checked():
     check("an unknown review_model stops the load", cfg is None and "gpt" in err, err)
     path.write_text(CONFIG.replace("  review_model: opus\n", ""))
     data, _, _ = run(["review-call", "--config", str(path), "--url",
-                      "https://github.com/acme/tienda-pagos/pull/7", "--dir", "/x"], {})
+                      "https://github.com/acme/tienda-pagos/pull/7", "--dir", "/x",
+                      "--sha", HEAD], {})
     check("no review_model → no model in the call: the subagent inherits",
           "model" not in data["agent"], data)
     mod.load_config(str(CFG_PATH))
