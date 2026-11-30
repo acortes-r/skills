@@ -6,7 +6,7 @@ compatibility: Requires git. Pull-request features require an authenticated GitH
 allowed-tools: Read, Grep, Glob, Bash, Agent
 metadata:
   version: 0.10.0
-  review_event: COMMENT, or APPROVE when no 🔴 or 🟠 survives at full coverage and nothing on the PR withholds it (open threads, a standing change request, unknown thread resolution)
+  review_event: COMMENT, or APPROVE when no 🔴 or 🟠 survives at full coverage and nothing on the PR withholds it (open threads, a standing change request, unknown thread resolution, CI red or pending)
   never_emits: REQUEST_CHANGES
   approves_only: after an explicit user go, or the skill's own verdict under --auto
   posted_language: es
@@ -69,6 +69,10 @@ the review outcome.
   thread resolution that cannot be read (`resolution: unknown`). The round
   goes out summary-only with those under `pendientes`. The publisher reads
   this itself and refuses `--approve`; `post_review.py blockers` prints it.
+- No approval while the CI of the reviewed commit is red or still running, or
+  cannot be read. The publisher reads it itself under `--approve` and sends the
+  round as `COMMENT` instead, ending `Listo para aprobar cuando el CI pase
+  (<checks>)`.
 - Never call `gh pr review --approve`, `--request-changes`, `gh pr merge`, or
   `gh pr close`. The one approval path is the publisher in step 7.
 - Read-only. Never edit, create, or delete repository files. The writes are the
@@ -331,6 +335,7 @@ are distinguishable without reading the sentence:
 | diff changes behavior, only 🔵 survive | ✅ `Se puede aprobar: sí — solo sugerencias, ninguna bloquea` |
 | findings dropped onto open threads | 🚫 `Se puede aprobar: no — <D> hallazgos ya están abiertos en hilos de <source (n)>, <source (n)>` |
 | `blockers` lists something (open threads, change request, unknown resolution) | 🚫 `Se puede aprobar: no — <n> hilos abiertos de <author (n)>, <author (n)> \| <login> pidió cambios \| no sé si los hilos están resueltos` (whichever apply, joined by `; `) |
+| the dry run printed `approval withheld: CI <state> (<checks>)` | 🚫 `Se puede aprobar: no — CI <rojo \| pendiente>: <checks>` |
 | diff changes behavior, no findings, full coverage | ✅ `Se puede aprobar: sí` |
 | diff changes behavior, no findings, reduced coverage | ⚠️ `Se puede aprobar: sí, pero lo apruebas tú — cobertura reducida: <reason>` |
 | diff changes no behavior | ✅ `Se puede aprobar: sí` |
@@ -376,6 +381,7 @@ round this run would publish:
 | behavior diff, no findings, reduced coverage | ❓ `¿Publico el resumen de la Ronda <R>? Revisión parcial: <reason>.` |
 | findings dropped onto open threads | ❓ `¿Publico el resumen de la Ronda <R>? Quedan <D> pendientes.` |
 | no findings, but `blockers` lists something | ❓ `¿Publico el resumen de la Ronda <R>? Quedan <D> pendientes.` |
+| approval withheld by CI | ❓ `¿Publico la Ronda <R> sin aprobar? Apruebo cuando el CI pase: <checks>.` |
 | a round already went out at this head, nothing new | 📭 `Ronda <R-1> ya publicada en <short sha>. Nada que enviar.` |
 | already approved at this head commit | 📭 `Ya aprobado en <short sha>. Nada que enviar.` |
 | no PR context | 📭 `Sin contexto de PR: no puedo publicar ni aprobar.` |
@@ -397,6 +403,7 @@ states what was sent, marked 🤖. A case that sends nothing keeps its 📭 line
 | approval sent | 🤖 `Aprobé el PR y publiqué <N> comentario(s).`, or `Aprobé el PR.` with none |
 | summary-only round sent | 🤖 `Publiqué el resumen de la Ronda <R>. <Revisión parcial: <reason> \| Quedan <D> pendientes>.` |
 | approval refused, round sent as `COMMENT` | 🤖 `Publiqué la Ronda <R> con <N> comentarios, sin aprobar: <publisher's reason>.` |
+| approval withheld by CI | 🤖 `Publiqué la Ronda <R> sin aprobar: CI <rojo \| pendiente> (<checks>).` |
 | only replies or resolutions sent | 🤖 `Respondí a <@autor> y cerré <K> hilos resueltos.` — whichever applies |
 | the head moved (exit 5) | 📭 `El PR avanzó de <old> a <new> mientras lo revisaba. No publiqué nada.` |
 | missing context or a publisher error | 📭 `Error: <reason>. No publiqué nada.` |
@@ -515,6 +522,14 @@ The publisher validates every inline target against the diff, degrades an
 untargetable finding into the round body, skips anything already posted, and
 resolves only open threads this account opened with a severity marker.
 
+**CI.** An `--approve` run reads the CI of the reviewed sha. A check that
+failed or has not finished, or a CI it cannot read, withholds the approval: the
+same run sends the round as `COMMENT`, its body ending `Listo para aprobar
+cuando el CI pase (<checks>)`, prints `approval withheld: CI <state>
+(<checks>)`, and exits 0. Nothing else to do: the next run after the CI settles
+approves. A second run while the CI still waits, with nothing new, sends no
+round.
+
 **Head moved.** The publisher exits 5 and prints `head moved: <old> → <new>`
 when the PR's head is no longer the reviewed sha, in the dry run or right
 before any write. Nothing further goes out: the new push has not been
@@ -578,6 +593,7 @@ report and after everything else, so another agent can read it:
 |---|---|
 | `approved` | an `APPROVE` review was sent |
 | `commented` | a `COMMENT` round with at least one new comment, the fallback of a refused approval, or only replies and resolutions with no review |
+| `blocked-ci` | the publisher printed `approval withheld: CI <state>`: the round went out as `COMMENT` (or nothing, when one already waits at this head). `reason` names the state and the checks |
 | `summary-only` | a `COMMENT` round with no new comment: reduced coverage, findings on open threads, a refused docs-only approval, or an approval withheld by `blockers` (open threads, a change request, unknown resolution) |
 | `nothing-sent` | the publisher found a round or approval already at this head with nothing new, or the diff was empty |
 | `head-moved` | the publisher exited 5: the PR's head is no longer the reviewed sha. `reason` is `head moved: <old> → <new>`; whatever it printed as `already published before the move` is counted in `comments`, `replies`, `resolved` |

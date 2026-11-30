@@ -69,7 +69,7 @@ BLOCKED = ("gh: GitHub GraphQL is not available from Claude Code sessions; "
 
 def run(argv, comments=None, reviews=None, sent=None, threads=None,
         graphql="ok", review_threads=None, ccr=None, sub=None, user="ok",
-        heads=None):
+        heads=None, checks=None, statuses=None, ci="ok"):
     """Run main() with a stubbed gh. Returns everything it printed.
 
     `graphql` is "ok", "blocked" (the cloud-session 403), or "error". `ccr` is
@@ -77,6 +77,8 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
     status` always fails, as in a cloud session; `user="fails"` makes
     `gh api user` fail too. `heads` is the head sha each read of the PR
     returns in turn, the last one repeating; by default it is always HEAD.
+    `checks` and `statuses` are the CI of the head: check runs and commit
+    statuses, none by default; `ci="fails"` makes reading them fail.
     """
     sent = sent if sent is not None else []
     heads = list(heads or [HEAD])
@@ -111,6 +113,14 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
         endpoint, _, query = endpoint.partition("?")
         if "page=" in query and "page=1" not in query.split("&"):
             return "[]"  # a single page of fixtures
+        if "/commits/" in endpoint:
+            if ci == "fails":
+                raise RuntimeError("gh: Resource not accessible (HTTP 403)")
+            if endpoint.endswith("/check-runs"):
+                return json.dumps({"total_count": len(checks or []),
+                                   "check_runs": checks or []})
+            if endpoint.endswith("/status"):
+                return json.dumps({"state": "success", "statuses": statuses or []})
         if endpoint.endswith("/ccr/review_threads"):
             if ccr is None:
                 raise RuntimeError("gh: Not Found (HTTP 404)")
@@ -854,6 +864,76 @@ def test_commit_id_is_the_reviewed_sha():
                "--reviewed-sha", HEAD], sent=sent)
     check("the round's commit_id is --reviewed-sha",
           len(sent) == 1 and sent[0]["commit_id"] == HEAD, out)
+
+
+# --- CI withholds an approval ------------------------------------------
+
+
+def run_check(name, status="completed", conclusion="success"):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+GREEN = [run_check("build"), run_check("lint", conclusion="skipped")]
+
+
+def test_green_ci_approves():
+    sent = []
+    out = run(["--approve"], checks=GREEN, sent=sent)
+    check("a green CI lets the approval through",
+          len(sent) == 1 and sent[0]["event"] == "APPROVE"
+          and "approval withheld" not in out, out)
+
+
+def test_red_ci_withholds_the_approval():
+    sent = []
+    checks = GREEN + [run_check("tests", conclusion="failure")]
+    statuses = [{"context": "ci/legacy", "state": "error"}]
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], checks=checks,
+              statuses=statuses, sent=sent)
+    body = sent[0]["body"] if sent else ""
+    check("a red CI turns the approval into a COMMENT round with the CI line",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and sent[0]["commit_id"] == HEAD
+          and body.startswith("Ronda 1 (abc1234). Sin comentarios")
+          and body.endswith("Listo para aprobar cuando el CI pase (ci/legacy, tests).")
+          and "approval withheld: CI failure (ci/legacy, tests)" in out
+          and "ci=failure" in out and "EXIT" not in out, out)
+
+
+def test_pending_ci_withholds_the_approval():
+    sent = []
+    checks = GREEN + [run_check("deploy-preview", status="in_progress", conclusion=None)]
+    findings = write("fci.json", [{"path": "app/models/user.rb", "line": 49,
+                                   "body": "🔵 Conviene extraer el aviso a un método."}])
+    out = run(["--approve", "--findings", findings], checks=checks, sent=sent)
+    check("a pending CI turns it into a COMMENT round, suggestions inline",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and len(sent[0]["comments"]) == 1
+          and sent[0]["body"].endswith("Listo para aprobar cuando el CI pase (deploy-preview).")
+          and "approval withheld: CI pending" in out, out)
+    dry = run(["--approve", "--dry-run"],
+              statuses=[{"context": "ci/legacy", "state": "pending"}])
+    check("the dry run shows the withheld approval before anything is sent",
+          '"event": "COMMENT"' in dry and "approve=blocked-ci" in dry, dry)
+
+
+def test_unreadable_ci_withholds_the_approval():
+    sent = []
+    out = run(["--approve"], ci="fails", sent=sent)
+    check("a CI that cannot be read withholds the approval",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and "no se pudo leer el CI" in sent[0]["body"], out)
+
+
+def test_a_ci_wait_is_not_repeated_at_the_same_head():
+    sent = []
+    at_head = [{"state": "COMMENTED", "commit_id": HEAD, "user": OURS,
+                "body": "Ronda 1 (abc1234). Sin comentarios.\n\n"
+                        "Listo para aprobar cuando el CI pase (tests)."}]
+    out = run(["--approve"], reviews=at_head, sent=sent,
+              checks=[run_check("tests", status="queued", conclusion=None)])
+    check("a second run while CI still waits sends no second round",
+          not sent and "No review created" in out and "EXIT" not in out, out)
 
 
 def main():
