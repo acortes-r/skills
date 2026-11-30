@@ -69,7 +69,7 @@ BLOCKED = ("gh: GitHub GraphQL is not available from Claude Code sessions; "
 
 def run(argv, comments=None, reviews=None, sent=None, threads=None,
         graphql="ok", review_threads=None, ccr=None, sub=None, user="ok",
-        heads=None, checks=None, statuses=None, ci="ok"):
+        heads=None, checks=None, statuses=None, ci="ok", dismiss="ok"):
     """Run main() with a stubbed gh. Returns everything it printed.
 
     `graphql` is "ok", "blocked" (the cloud-session 403), or "error". `ccr` is
@@ -79,6 +79,7 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
     returns in turn, the last one repeating; by default it is always HEAD.
     `checks` and `statuses` are the CI of the head: check runs and commit
     statuses, none by default; `ci="fails"` makes reading them fail.
+    `dismiss="fails"` makes GitHub reject a dismissal.
     """
     sent = sent if sent is not None else []
     heads = list(heads or [HEAD])
@@ -109,7 +110,8 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
         if "--paginate" in args:
             raise AssertionError(f"--paginate breaks in cloud sessions: {args!r}")
         endpoint = next(a for a in args[1:] if not a.startswith("-")
-                        and a not in ("POST", "Accept: application/vnd.github.diff"))
+                        and a not in ("POST", "PUT",
+                                      "Accept: application/vnd.github.diff"))
         endpoint, _, query = endpoint.partition("?")
         if "page=" in query and "page=1" not in query.split("&"):
             return "[]"  # a single page of fixtures
@@ -121,6 +123,12 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
                                    "check_runs": checks or []})
             if endpoint.endswith("/status"):
                 return json.dumps({"state": "success", "statuses": statuses or []})
+        if endpoint.endswith("/dismissals"):
+            if dismiss == "fails":
+                raise RuntimeError("gh: Can not dismiss a review on a protected "
+                                   "branch (HTTP 422)")
+            sent.append({"dismiss": int(endpoint.split("/")[-2]), **json.loads(stdin)})
+            return "{}"
         if endpoint.endswith("/ccr/review_threads"):
             if ccr is None:
                 raise RuntimeError("gh: Not Found (HTTP 404)")
@@ -934,6 +942,65 @@ def test_a_ci_wait_is_not_repeated_at_the_same_head():
               checks=[run_check("tests", status="queued", conclusion=None)])
     check("a second run while CI still waits sends no second round",
           not sent and "No review created" in out and "EXIT" not in out, out)
+
+
+# --- retracting our approval ------------------------------------------
+
+OUR_APPROVAL = {"id": 9001, "state": "APPROVED", "commit_id": "0ld" + "0" * 37,
+                "user": OURS, "body": "Ronda 1 (0ld0000). Sin comentarios nuevos.",
+                "submitted_at": "2026-01-02T10:00:00Z"}
+
+
+def test_an_important_finding_retracts_our_approval():
+    sent = []
+    findings = write("fd.json", [{"path": "app/models/user.rb", "line": 49,
+                                  "body": FINDING_BODY}])
+    out = run(["--findings", findings, "--reviewed-sha", HEAD],
+              reviews=[OUR_APPROVAL], sent=sent)
+    dismissals = [item for item in sent if "dismiss" in item]
+    check("a round with a 🟠 dismisses our standing approval after it is out",
+          len(sent) == 2 and sent[0].get("event") == "COMMENT"
+          and dismissals == [{"dismiss": 9001, "event": "DISMISS",
+                              "message": "Retiro mi aprobación: la Ronda 2 encontró "
+                                         "un problema crítico o importante. "
+                                         "https://example.test/r/1"}]
+          and "dismiss=1" in out and "EXIT" not in out, out)
+
+
+def test_a_rejected_dismissal_leaves_the_approval_standing():
+    sent = []
+    findings = write("fd2.json", [{"path": "app/models/user.rb", "line": 49,
+                                   "body": FINDING_BODY}])
+    out = run(["--findings", findings], reviews=[OUR_APPROVAL], sent=sent,
+              dismiss="fails")
+    check("a dismissal GitHub rejects does not fail the run",
+          len(sent) == 1 and sent[0].get("event") == "COMMENT"
+          and "approval still standing" in out and "EXIT" not in out, out)
+
+
+def test_open_threads_retract_our_approval():
+    sent = []
+    out = run(["--summary", write("sd.json", {"pendientes": ["`revisor-ajeno`: x"]})],
+              reviews=[OUR_APPROVAL], review_threads=OPEN_THEIRS, sent=sent)
+    check("a summary round while threads are open dismisses our approval",
+          [item.get("dismiss") for item in sent] == [None, 9001]
+          and "tiene pendientes que impiden aprobar" in sent[-1]["message"], out)
+
+
+def test_a_suggestion_round_keeps_our_approval():
+    sent = []
+    findings = write("fd3.json", [{"path": "app/models/user.rb", "line": 49,
+                                   "body": "🔵 Conviene extraer el aviso a un método."}])
+    out = run(["--findings", findings], reviews=[OUR_APPROVAL], sent=sent)
+    check("a round with only 🔵 and nothing open keeps our approval",
+          len(sent) == 1 and "dismiss=0" in out, out)
+    sent = []
+    dismissed = {**OUR_APPROVAL, "state": "DISMISSED"}
+    out = run(["--findings", write("fd4.json", [{"path": "app/models/user.rb",
+                                                 "line": 49, "body": FINDING_BODY}])],
+              reviews=[dismissed], sent=sent)
+    check("an approval already dismissed is not dismissed again",
+          len(sent) == 1 and "dismiss=0" in out, out)
 
 
 def main():

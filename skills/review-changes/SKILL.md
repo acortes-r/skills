@@ -75,9 +75,12 @@ the review outcome.
   (<checks>)`.
 - Never call `gh pr review --approve`, `--request-changes`, `gh pr merge`, or
   `gh pr close`. The one approval path is the publisher in step 7.
+- An approval of ours does not outlive a problem. A round that publishes a 🔴
+  or 🟠, or goes out while an approval would be refused (open threads, a
+  standing change request), dismisses our standing approvals once it is out.
 - Read-only. Never edit, create, or delete repository files. The writes are the
-  PR review, its replies, and resolving our own settled threads, all through
-  step 7 — or, in local mode, the one report file outside the repository.
+  PR review, its replies, resolving our own settled threads, and dismissing our
+  own approvals, all through step 7 — or, in local mode, the one report file outside the repository.
 - *(go)* Never publish before printing the exact comment bodies and receiving an
   explicit go from the user.
 - One round per head commit. A round that would add nothing new at a commit
@@ -390,6 +393,8 @@ round this run would publish:
 
 When the same yes also resolves threads, the question ends with
 `y cierro <K> hilos resueltos`: `¿Apruebo el PR y cierro 2 hilos resueltos?`.
+When the dry run lists approvals that would be dismissed, it ends with
+`y retiro mi aprobación anterior`.
 
 ❓ is the only marker that means an answer is expected. 📭 closes the run. Seeing
 one or the other is enough to know whether anything is waiting on the user.
@@ -522,6 +527,14 @@ The publisher validates every inline target against the diff, degrades an
 untargetable finding into the round body, skips anything already posted, and
 resolves only open threads this account opened with a severity marker.
 
+**Retracting our approval.** A `COMMENT` round that carries a new 🔴 or 🟠,
+or goes out while `blockers` would refuse an approval (open threads, a standing
+change request), dismisses this account's standing approvals after the round is
+out, each with `Retiro mi aprobación: la Ronda <R> <why>. <round url>`. The dry
+run lists them under `our approvals that would be dismissed`. A dismissal
+GitHub rejects — a protected branch, missing permissions — does not fail the
+run: the output says `approval still standing`.
+
 **CI.** An `--approve` run reads the CI of the reviewed sha. A check that
 failed or has not finished, or a CI it cannot read, withholds the approval: the
 same run sends the round as `COMMENT`, its body ending `Listo para aprobar
@@ -574,7 +587,7 @@ report and after everything else, so another agent can read it:
 
 ````
 ```review-result
-{"repo":"<owner>/<name>","pr":<n>,"url":"<url>","author":"<login>","head":"<short sha>","round":<R>,"comments":{"critical":0,"important":0,"suggestion":1},"replies":0,"resolved":1,"action":"approved","reason":"solo sugerencias, cobertura completa"}
+{"repo":"<owner>/<name>","pr":<n>,"url":"<url>","author":"<login>","head":"<short sha>","round":<R>,"comments":{"critical":0,"important":0,"suggestion":1},"replies":0,"resolved":1,"action":"approved","reason":"solo sugerencias, cobertura completa","approval_still_standing":false}
 ```
 ````
 
@@ -585,6 +598,7 @@ report and after everything else, so another agent can read it:
 | `round` | the publisher's `round=`; `null` when no review was created |
 | `comments` | new comments sent in this round by severity, inline and degraded |
 | `replies`, `resolved` | replies sent and threads resolved |
+| `approval_still_standing` | `true` when the publisher printed `approval still standing`: the round should have retracted our approval and GitHub refused. `false` otherwise |
 | `reason` | one short Spanish clause: why this action, or the error |
 
 `action` is exactly one of:

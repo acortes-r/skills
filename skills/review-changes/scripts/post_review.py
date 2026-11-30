@@ -35,6 +35,12 @@ Invariants enforced here rather than left to the caller:
     re-review does not repost a comment whose code has since moved lines.
   * A thread is resolved only when it is still open and this account opened it
     with a severity marker.
+  * A COMMENT round that publishes a 🔴 or 🟠, or goes out while an approval
+    would be refused (an open thread, a standing CHANGES_REQUESTED), retracts
+    this account's standing approvals once it is out: each is dismissed with a
+    one-line message linking the round. A dismissal GitHub rejects (a
+    protected branch, say) is not fatal: the output says `approval still
+    standing`.
   * With --reviewed-sha, nothing is written unless the PR's head is still that
     commit: the head is read over REST right before every write (the round, the
     approval, each reply, each resolution), and a moved head stops the run with
@@ -800,6 +806,53 @@ def send_review(args, payload, label):
     return url
 
 
+# --- retracting our approval ----------------------------------------------
+
+
+def standing_approvals(reviews):
+    """Our reviews that still approve: GitHub marks a dismissed one DISMISSED."""
+    return [r for r in reviews if r.get("state") == "APPROVED" and r.get("id")]
+
+
+def blocking_in_round(findings, posted):
+    """True when this round publishes a 🔴 or 🟠 that is not already on the PR."""
+    return any((f.get("body") or "").lstrip().startswith(BLOCKING_MARKERS)
+               and (f.get("path"), opening((f.get("body") or "").strip())) not in posted
+               for f in findings if f.get("path"))
+
+
+def retraction_reason(args, findings, posted, everyone):
+    """Why this round retracts our approval, in words, or "" when it does not."""
+    if blocking_in_round(findings, posted):
+        return "encontró un problema crítico o importante"
+    try:
+        blockers = approval_blockers(args.repo, args.pr, everyone)
+    except RuntimeError as err:
+        print(f"post_review: could not read the PR's threads ({err}); "
+              "approval left as is.", file=sys.stderr)
+        return ""
+    if blockers["openThreads"] or blockers["changesRequested"]:
+        return "tiene pendientes que impiden aprobar"
+    return ""
+
+
+def dismiss_approvals(args, approvals, message):
+    """Dismiss each approval. Returns the ids GitHub would not dismiss."""
+    standing = []
+    for review in approvals:
+        guard_head(args)
+        try:
+            gh(["api", "-X", "PUT", f"repos/{args.repo}/pulls/{args.pr}/reviews/"
+                f"{review['id']}/dismissals", "--input", "-"],
+               stdin=json.dumps({"message": message, "event": "DISMISS"}))
+            args.published.append(f"dismissed approval {review['id']}")
+        except RuntimeError as err:
+            standing.append(review["id"])
+            print(f"post_review: approval still standing: review {review['id']} "
+                  f"could not be dismissed.\n{err}", file=sys.stderr)
+    return standing
+
+
 # --- what withholds an approval -------------------------------------------
 
 
@@ -1155,7 +1208,8 @@ def main():
     skipped += skipped_replies
 
     sha = reviewed_head(args)
-    reviews = our_reviews(args.repo, args.pr, login)
+    everyone = all_reviews(args.repo, args.pr)
+    reviews = our_reviews(args.repo, args.pr, login, everyone)
     number = next_round(reviews)
     threads = resolvable_threads(args.repo, args.pr, resolve, login)
 
@@ -1174,10 +1228,17 @@ def main():
               f"new remains (already-posted={skipped}). No review created.")
         return
 
+    # Only a round that goes out can retract; the PR's threads are read only
+    # when there is an approval of ours to retract.
+    approvals = standing_approvals(reviews) if payload is not None else []
+    why = retraction_reason(args, findings, posted, everyone) if approvals else ""
+    if not why:
+        approvals = []
+
     counters = (f"round={number if payload else '-'} inline={len(inline)} "
                 f"degraded={len(new_lines) - len(inline)} "
                 f"replies={len(pending_replies)} resolve={len(threads)} "
-                f"already-posted={skipped}")
+                f"dismiss={len(approvals)} already-posted={skipped}")
 
     if args.dry_run:
         if payload is not None:
@@ -1191,6 +1252,9 @@ def main():
         if threads:
             print("post_review: threads that would be resolved:")
             print(json.dumps(threads, indent=2))
+        if approvals:
+            print(f"post_review: our approvals that would be dismissed ({why}):")
+            print(json.dumps([r["id"] for r in approvals]))
         print(f"post_review: {counters}")
         return
 
@@ -1198,9 +1262,18 @@ def main():
 
     failed = send_replies(args, pending_replies) + resolve_threads(args, threads)
 
+    standing = []
+    if approvals:
+        message = f"Retiro mi aprobación: la Ronda {number} {why}."
+        standing = dismiss_approvals(args, approvals,
+                                     f"{message} {url}" if url else message)
+
     print(f"post_review: published as {REVIEW_EVENT} — {counters}")
     if url:
         print(f"post_review: {url}")
+    if standing:
+        print(f"post_review: approval still standing: {len(standing)} of our "
+              "approvals could not be dismissed.")
     if failed:
         print(f"post_review: {failed} reply(ies) or thread(s) failed. The "
               "review itself was published.", file=sys.stderr)
