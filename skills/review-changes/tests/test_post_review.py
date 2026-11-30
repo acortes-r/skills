@@ -1056,7 +1056,23 @@ def test_more_than_five_threads_are_cut():
     check("more than five open threads list five and +N más",
           len(gaps) == 1 and gaps[0].startswith("7 hilos abiertos: `revisor-0` (")
           and gaps[0].count("https://example.test/c/") == 5
-          and gaps[0].endswith(", +2 más"), out)
+          and gaps[0].endswith(") +2 más"), out)
+
+
+def test_more_than_five_checks_are_cut():
+    names = [f"e2e-reserva-{n}" for n in range(8)]
+    listed = ", ".join(f"`{name}`" for name in names[:5])
+    for conclusion, verb, status in (("failure", "falla", "completed"),
+                                     (None, "sigue corriendo", "in_progress")):
+        for count, tail in ((5, ""), (8, " +3 más")):
+            sent = []
+            checks = [run_check(n, status=status, conclusion=conclusion)
+                      for n in names[:count]]
+            out = run(["--summary", write("sc.json", {"resueltos": ["`a.rb:1` — N+1"]})],
+                      sent=sent, checks=checks)
+            gaps = gaps_of(sent[0]["body"]) if sent else []
+            check(f"{count} checks that {verb} list five at most",
+                  gaps == [f"CI en verde: {verb} {listed}{tail}"], out)
 
 
 def test_only_suggestions_leave_no_gaps():

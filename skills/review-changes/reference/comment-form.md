@@ -176,10 +176,11 @@ Pendientes:
   per unmet criterion, in this order: `Resolver N comentarios
   críticos/importantes de esta ronda`; `CI en verde: falla …` or `CI en verde:
   sigue corriendo …`; `N hilos abiertos: <autor> (<link>), …` (anyone's, not
-  outdated; five at most, then `+N más`); `Cambios pedidos por @<login> sin
-  atender`; `Estado de los hilos sin verificar`. The publisher builds it from
-  the same reads that decide an approval (`blockers`, the CI of the sha). A
-  round held back only by 🔵 suggestions has no such list.
+  outdated); `Cambios pedidos por @<login> sin atender`; `Estado de los hilos
+  sin verificar`. The checks and the threads list five at most, then
+  `+N más`. The publisher builds it from the same reads that decide an
+  approval (`blockers`, the CI of the sha). A round held back only by 🔵
+  suggestions has no such list.
 
 ## Approve body
 

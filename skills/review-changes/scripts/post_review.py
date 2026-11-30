@@ -561,6 +561,14 @@ def blocking_count(new_lines):
                if line.partition(" — ")[2].startswith(heavy))
 
 
+def capped(items, total=None):
+    """The first MAX_LISTED items, in order, then ` +N más` for the rest."""
+    total = len(items) if total is None else total
+    shown = ", ".join(items[:MAX_LISTED])
+    rest = total - min(len(items), MAX_LISTED)
+    return f"{shown} +{rest} más" if rest > 0 else shown
+
+
 def approval_gaps(new_lines, ci, ci_names, blockers):
     """What this round still lacks to be approved, one line per criterion.
 
@@ -580,17 +588,15 @@ def approval_gaps(new_lines, ci, ci_names, blockers):
         else:
             verb = "falla" if ci == "failure" else "sigue corriendo"
             gaps.append(f"{CI_WAIT}: {verb} "
-                        + ", ".join(f"`{name}`" for name in ci_names))
+                        + capped([f"`{name}`" for name in ci_names]))
     if blockers is None:
         gaps.append(THREADS_UNKNOWN)
         return gaps
     if blockers["openThreads"]:
-        shown = [f"`{t['author']}` ({t['link']})" for t in blockers["open"][:MAX_LISTED]]
-        rest = blockers["openThreads"] - len(shown)
-        if rest > 0:
-            shown.append(f"+{rest} más")
         word = "hilos abiertos" if blockers["openThreads"] != 1 else "hilo abierto"
-        gaps.append(f"{blockers['openThreads']} {word}: " + ", ".join(shown))
+        gaps.append(f"{blockers['openThreads']} {word}: " + capped(
+            [f"`{t['author']}` ({t['link']})" for t in blockers["open"]],
+            blockers["openThreads"]))
     if blockers["changesRequested"]:
         gaps.append("Cambios pedidos por "
                     + ", ".join(f"@{who}" for who in blockers["changesRequested"])
