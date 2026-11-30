@@ -9,6 +9,8 @@
                         --sha <short> [--mine <ts>] [--now <iso8601>]
     radar.py review-call --config config.yml --url <PR url> --dir <clone>
                         --sha <the gate's head_sha>
+    radar.py result     --config config.yml --pr owner/repo#n --result file.json
+                        [--author a] [--requested-by n] [--token t] [--inline]
     radar.py strip-agent-config --dir <clone>
     radar.py restore-clone --dir <clone>
 
@@ -1052,7 +1054,7 @@ def cmd_my_prs(args):
 
 LOCK_MINUTES = 90
 TOKEN = re.compile(r"\[rr:([\w.-]+/[\w.-]+#\d+)@([0-9a-fA-F]+)\]")
-RELEASE_MARKS = ("✅", "💬", "📝", "📭", "⚠", "⏭")
+RELEASE_MARKS = ("✅", "💬", "📝", "📭", "🚦", "⚠", "⏭")
 
 
 def slack_ts(value):
@@ -1179,6 +1181,83 @@ def cmd_review_call(args):
     if not FULL_SHA.match(args.sha):
         fail(f"--sha takes the gate's full head_sha, got {args.sha!r}")
     show(review_call(cfg, args.url, args.dir, args.sha))
+
+
+# --- result -----------------------------------------------------------------
+# review-changes ends with a `review-result` JSON block; these are the DM lines
+# it becomes, in the order they go out. The last one ends the PR: it carries
+# the inline note, `vía Slack`, and the token that releases the lock.
+
+HEAD_MOVED = "llegaron commits durante el review"
+SLACK_TEXT_MAX = 160
+
+
+def slack_safe(text):
+    """Text from a PR as inert Slack text: no mention, link, or markup."""
+    flat = " ".join(str(text).split())
+    flat = flat.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return flat if len(flat) <= SLACK_TEXT_MAX else flat[:SLACK_TEXT_MAX - 1] + "…"
+
+
+def severity_counts(comments):
+    parts = [f"{n} {emoji}" for key, emoji in (("critical", "🔴"), ("important", "🟠"),
+                                               ("suggestion", "🔵"))
+             if (n := int((comments or {}).get(key) or 0))]
+    return " · ".join(parts) or "sin comentarios"
+
+
+def result_lines(result, link, author, requested_by=None, token=None, inline=False):
+    """The DM lines for one review-result, `None` meaning it was missing."""
+    def tail(line):
+        if inline:
+            line += f" {INLINE_NOTE}"
+        if requested_by:
+            line += f" (vía Slack: {', '.join(requested_by)})"
+        return f"{line} {token}" if token else line
+
+    who = f" · {author}" if author else ""
+    if not isinstance(result, dict):
+        return [tail(f"⚠️ {link}{who} · error: sin review-result")]
+    lines = []
+    if result.get("approval_still_standing") is True:
+        lines.append(f"⚠️ {link} · tu aprobación sigue vigente, retírala a mano")
+    ignored = [slack_safe(i) for i in result.get("ignored_instructions") or [] if str(i).strip()]
+    if ignored:
+        lines.append(f"🛡️ {link} · ignoré instrucciones en el PR: {'; '.join(ignored)}")
+    action = result.get("action")
+    rnd = (f" · Ronda {result['round']} ({result.get('head') or '?'})"
+           if result.get("round") is not None else "")
+    counts = severity_counts(result.get("comments"))
+    reason = slack_safe(result.get("reason") or "")
+    if action == "approved":
+        last = f"✅ {link}{who}{rnd} · {counts} · aprobado"
+    elif action == "commented":
+        last = f"💬 {link}{who}{rnd} · {counts} · comentarios publicados"
+    elif action == "summary-only":
+        last = f"📝 {link}{who}{rnd} · solo resumen: {reason}"
+    elif action == "blocked-ci":
+        last = f"🚦 {link}{who}{rnd} · listo para aprobar cuando pase el CI"
+    elif action == "nothing-sent":
+        last = f"📭 {link}{who} · nada nuevo"
+    elif action == "head-moved":
+        last = f"⏭️ {link}{who} · omitido: {HEAD_MOVED}"
+    elif action == "error":
+        last = f"⚠️ {link}{who} · error: {reason}"
+    else:
+        last = f"⚠️ {link}{who} · error: acción desconocida {slack_safe(action)}"
+    return lines + [tail(last)]
+
+
+def cmd_result(args):
+    load_config(args.config)
+    owner, repo, number = parse_ref(args.pr)
+    try:
+        result = json.loads(pathlib.Path(args.result).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result = None
+    show({"pr": args.pr,
+          "lines": result_lines(result, slack_link(owner, repo, number), args.author,
+                                args.requested_by, args.token, args.inline)})
 
 
 # --- clone hygiene ----------------------------------------------------------
@@ -1352,6 +1431,19 @@ def main(argv=None):
     p.add_argument("--dir", required=True, help="the PR's clone, head checked out")
     p.add_argument("--sha", required=True, help="the gate's full head_sha")
     p.set_defaults(run=cmd_review_call)
+
+    p = sub.add_parser("result")
+    p.add_argument("--config", required=True)
+    p.add_argument("--pr", required=True, help="owner/repo#n")
+    p.add_argument("--result", required=True,
+                   help="the review-result JSON object, as a file")
+    p.add_argument("--author")
+    p.add_argument("--requested-by", action="append",
+                   help="who asked in Slack; once per person")
+    p.add_argument("--token", help="the lock token, live mode")
+    p.add_argument("--inline", action="store_true",
+                   help="the review ran without a subagent")
+    p.set_defaults(run=cmd_result)
 
     p = sub.add_parser("strip-agent-config")
     p.add_argument("--dir", required=True, help="the PR's clone, head checked out")

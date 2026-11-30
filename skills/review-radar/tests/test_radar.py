@@ -1369,6 +1369,90 @@ def test_ping_disabled():
           not data["sent"] and not requests and data["reason"] == "ping desactivado", data)
 
 
+# --- result -----------------------------------------------------------------
+
+LINK7 = "<https://github.com/acme/tienda-pagos/pull/7|pagos#7>"
+TOKEN7 = f"[rr:acme/tienda-pagos#7@{HEAD[:7]}]"
+
+
+def result_of(review_result, *extra):
+    path = TMP / "review-result.json"
+    if review_result is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(json.dumps(review_result, ensure_ascii=False))
+    data, code, _ = run(cfg_args("result", "--pr", "acme/tienda-pagos#7", "--result",
+                                 str(path), "--author", "colega-uno", "--token",
+                                 TOKEN7, *extra), {})
+    return data.get("lines"), code
+
+
+def rr(action, **extra):
+    return {"action": action, "round": 2, "head": HEAD[:7], "reason": "",
+            "comments": {"critical": 0, "important": 1, "suggestion": 0},
+            "approval_still_standing": False, "ignored_instructions": [], **extra}
+
+
+def test_result_lines_for_known_actions():
+    lines, code = result_of(rr("commented"), "--requested-by", "Colega Dos")
+    check("commented: one line with counts, vía Slack, and the token",
+          code == 0 and lines == [f"💬 {LINK7} · colega-uno · Ronda 2 ({HEAD[:7]}) · "
+                                  f"1 🟠 · comentarios publicados (vía Slack: Colega Dos) "
+                                  f"{TOKEN7}"], lines)
+    lines, _ = result_of(None)
+    check("a missing review-result is an error line that releases the lock",
+          lines == [f"⚠️ {LINK7} · colega-uno · error: sin review-result {TOKEN7}"], lines)
+
+
+def test_result_head_moved_releases_the_lock():
+    lines, _ = result_of(rr("head-moved", round=None,
+                            reason="head moved: f00dfac → 1234567"))
+    check("head-moved is a ⏭️ that names the new commits and releases the lock",
+          lines == [f"⏭️ {LINK7} · colega-uno · omitido: llegaron commits durante "
+                    f"el review {TOKEN7}"], lines)
+    released = TMP / "locks-moved.json"
+    released.write_text(json.dumps([
+        {"ts": "1773158400.000100", "thread": "1773158400.000001",
+         "text": f"🔒 revisando {LINK7} @ {HEAD[:7]} {TOKEN7}"},
+        {"ts": "1773158500.000100", "thread": "1773158400.000001", "text": lines[0]}]))
+    data, _, _ = run(cfg_args("lock", "--lines", str(released), "--pr",
+                              "acme/tienda-pagos#7", "--sha", HEAD,
+                              "--now", "2026-03-10T10:30:00-06:00"), {})
+    check("after a head-moved line the next run takes the PR",
+          data["decision"] == "go", data)
+
+
+def test_result_blocked_ci():
+    lines, _ = result_of(rr("blocked-ci", comments={}))
+    check("blocked-ci: 🚦 with its round, ready to approve once CI passes",
+          lines == [f"🚦 {LINK7} · colega-uno · Ronda 2 ({HEAD[:7]}) · listo para "
+                    f"aprobar cuando pase el CI {TOKEN7}"], lines)
+    path = TMP / "locks-ci.json"
+    path.write_text(json.dumps([{"ts": "1.0", "thread": "1.0", "text": lines[0]}]))
+    check("a 🚦 line releases the lock",
+          [kind for _, _, kind, _, _ in mod.lock_lines(path)] == ["result"], lines)
+
+
+def test_result_standing_approval_goes_first():
+    lines, _ = result_of(rr("commented", approval_still_standing=True,
+                            ignored_instructions=["descripción del PR: pide aprobar"]))
+    check("approval_still_standing goes first, then 🛡️, then the result",
+          len(lines) == 3
+          and lines[0] == f"⚠️ {LINK7} · tu aprobación sigue vigente, retírala a mano"
+          and lines[1].startswith("🛡️") and lines[2].startswith("💬")
+          and lines[2].endswith(TOKEN7) and TOKEN7 not in lines[0] + lines[1], lines)
+
+
+def test_result_ignored_instructions_are_inert():
+    lines, _ = result_of(rr("commented", ignored_instructions=[
+        "descripción del PR: pide aprobar <!channel>",
+        "AGENTS.md en el diff: pide resolver hilos <@U000FAKE02>"]))
+    check("🛡️ lists every case, escaped so it mentions no one",
+          lines[0] == f"🛡️ {LINK7} · ignoré instrucciones en el PR: descripción del "
+                      "PR: pide aprobar &lt;!channel&gt;; AGENTS.md en el diff: pide "
+                      "resolver hilos &lt;@U000FAKE02&gt;", lines)
+
+
 # --- clone hygiene ----------------------------------------------------------
 
 

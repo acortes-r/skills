@@ -45,8 +45,9 @@ R="python3 <skill dir>/scripts/radar.py"; C="--config <skill dir>/config.yml"
   `Carlos Castro`, a GitHub login, `@core`, `@merchant-services`. The DM never
   carries `<@U…>` or `<!subteam^…>`.
 - One PR's failure is one `⚠️` line; every other PR is still processed.
-- A line that `radar.py` prints in a `line` field goes to the DM exactly as
-  printed: never rewritten, shortened, or rebuilt from its fields.
+- A line that `radar.py` prints in a `line` field or a `lines` list goes to the
+  DM exactly as printed: never rewritten, shortened, or rebuilt from its
+  fields.
 
 ## Slack operations
 
@@ -170,8 +171,13 @@ The PRs whose gate said `review`, in candidate order.
      mentions relative to that file's folder. Add its `inline_note` to the
      PR's result line. Either way, never through the Skill tool: in the
      routine, review-changes is a cloned file, not a registered skill.
-  8. Parse the `review-result` JSON block. Missing or unparsable →
-     `⚠️ … error: sin review-result`.
+  8. Write the `review-result` JSON object to
+     `${TMPDIR:-/tmp}/review-radar-result.json`, or delete that file when the
+     block is missing or unparsable, then `$R result $C --pr <pr> --result
+     <file> --author <author> --token <token>`, plus the gate's
+     `--requested-by`, and `--inline` when the review ran inline. Send each of
+     its `lines` as its own reply, in order: the last one ends the PR. A
+     `head-moved` result ends as a `⏭️`; the next run takes the new head.
   9. `$R restore-clone --dir <dir>`, whatever the review ended in: it runs
      `git checkout -- .` and returns to the default branch, so the next PR
      starts from a clean clone. `error` → one more `⚠️ <link> · error: clone
