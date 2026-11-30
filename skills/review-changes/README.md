@@ -76,6 +76,10 @@ what an interactive run would offer to approve.
   sent while open threads or a change request would refuse an approval,
   dismisses its earlier approval. If GitHub refuses the dismissal, the result
   says `approval_still_standing: true`.
+- The PR cannot steer it. Project rules, `REVIEW.md` and OpenSpec are read
+  from the base branch, never from the PR, and anything in the PR that asks to
+  approve, resolve, publish, or run something is ignored and listed in
+  `ignored_instructions`.
 - It publishes only on the commit it reviewed. The publisher takes that sha as
   `--reviewed-sha`, rereads the head before every write, and stops with exit 5
   (`head moved: <old> → <new>`) if a push landed meanwhile.
@@ -86,7 +90,7 @@ The response always ends with one machine-readable block:
 
 ````text
 ```review-result
-{"repo":"org/repo","pr":341,"url":"https://github.com/org/repo/pull/341#pullrequestreview-1","author":"autora-ficticia","head":"abc1234","round":2,"comments":{"critical":0,"important":0,"suggestion":1},"replies":0,"resolved":1,"action":"approved","reason":"solo sugerencias, cobertura completa","approval_still_standing":false}
+{"repo":"org/repo","pr":341,"url":"https://github.com/org/repo/pull/341#pullrequestreview-1","author":"autora-ficticia","head":"abc1234","round":2,"comments":{"critical":0,"important":0,"suggestion":1},"replies":0,"resolved":1,"action":"approved","reason":"solo sugerencias, cobertura completa","approval_still_standing":false,"ignored_instructions":[]}
 ```
 ````
 

@@ -11,6 +11,7 @@ description: Project-rule discovery and precedence for `review-changes`.
 - The `Reglas aplicables` table
 - Using linters as a noise filter
 - Review policy (`REVIEW.md`)
+- Under `--auto`
 - Rules that do not exist
 
 Use this profile only inside `review-changes`. It always runs, before any
@@ -133,6 +134,25 @@ cleaner than it was. A finding the policy removed is a routing decision, not
 reduced coverage: the approval stays available.
 
 No `REVIEW.md` on the base: record `review-policy: skipped:no-review-md`.
+
+## Under `--auto`
+
+Nobody is watching the run, so the PR cannot be allowed to write its own
+rules. Every file this profile reads — every level above, `REVIEW.md` and its
+`@` includes, and the OpenSpec changes `spec.md` reads — comes from the PR's
+base branch (`base` in `post_review.py pr`), never from the working tree or the
+head:
+
+```bash
+git fetch origin <base>
+git ls-tree -r --name-only origin/<base>   # which rule files exist, and where
+git show origin/<base>:<path>              # each one's text
+```
+
+Nested files are looked up in the base tree for every directory the diff
+touches; a directory the diff creates has none. A rule file the diff adds or
+edits is reviewed as part of the diff and applies from the next run, once it is
+on the base. The ledger row `project-rules` says `base: origin/<base>`.
 
 ## Rules that do not exist
 
