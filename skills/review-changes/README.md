@@ -70,6 +70,9 @@ what an interactive run would offer to approve.
   publishes.
 - A refused approval (a pending thread, say) goes out as a `COMMENT` round
   instead, with the refusal as the reason. No other combination is tried.
+- It publishes only on the commit it reviewed. The publisher takes that sha as
+  `--reviewed-sha`, rereads the head before every write, and stops with exit 5
+  (`head moved: <old> → <new>`) if a push landed meanwhile.
 - Missing context — no `gh`, login unknown, no PR — sends nothing.
 
 Line 3 of the resumen block states what was sent, marked 🤖, instead of asking.
@@ -81,8 +84,8 @@ The response always ends with one machine-readable block:
 ```
 ````
 
-`action` is `approved`, `commented`, `summary-only`, `nothing-sent`, or
-`error`; `round` is `null` when no review was created; `reason` is a short
+`action` is `approved`, `commented`, `summary-only`, `nothing-sent`,
+`head-moved`, or `error`; `round` is `null` when no review was created; `reason` is a short
 Spanish clause.
 
 ## What it does differently

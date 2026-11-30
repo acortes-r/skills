@@ -40,7 +40,7 @@ DIFF = """--- a/app/models/user.rb
 
 FINDING_BODY = "🟠 `user` puede ser nil — `find_by` devuelve nil."
 REPLY_BODY = "El retry viene del webhook, no del cliente."
-HEAD = "abc1234def5678"
+HEAD = "abc1234def5678" + "0" * 26
 PULL = {"number": 1, "title": "Agrega avisos de reserva", "body": "",
         "user": {"login": "autora-ficticia", "type": "User"}, "draft": False,
         "base": {"ref": "main"}, "head": {"ref": "feat/avisos", "sha": HEAD},
@@ -68,15 +68,18 @@ BLOCKED = ("gh: GitHub GraphQL is not available from Claude Code sessions; "
 
 
 def run(argv, comments=None, reviews=None, sent=None, threads=None,
-        graphql="ok", review_threads=None, ccr=None, sub=None, user="ok"):
+        graphql="ok", review_threads=None, ccr=None, sub=None, user="ok",
+        heads=None):
     """Run main() with a stubbed gh. Returns everything it printed.
 
     `graphql` is "ok", "blocked" (the cloud-session 403), or "error". `ccr` is
     the `ccr/review_threads` answer; None makes that route fail. `gh auth
     status` always fails, as in a cloud session; `user="fails"` makes
-    `gh api user` fail too.
+    `gh api user` fail too. `heads` is the head sha each read of the PR
+    returns in turn, the last one repeating; by default it is always HEAD.
     """
     sent = sent if sent is not None else []
+    heads = list(heads or [HEAD])
 
     def fake_gh(args, stdin=None):
         if args[:2] == ["auth", "status"]:
@@ -118,7 +121,8 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
         if endpoint == "repos/o/n/pulls/1":
             if "Accept: application/vnd.github.diff" in args:
                 return DIFF
-            return json.dumps(PULL)
+            sha = heads.pop(0) if len(heads) > 1 else heads[0]
+            return json.dumps({**PULL, "head": {**PULL["head"], "sha": sha}})
         if endpoint.endswith("/files"):
             return json.dumps([{"filename": "app/models/user.rb"}])
         if endpoint.startswith("repos/o/n/issues/"):
@@ -776,12 +780,13 @@ def test_approve_refuses_unknown_resolution():
 
 def test_auto_approval_always_has_a_body():
     sent = []
-    out = run(["--approve", "--auto"], sent=sent)
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], sent=sent)
     check("an --auto approval with nothing to say still carries its round line",
           len(sent) == 1 and sent[0].get("body") == "Ronda 1 (abc1234). Sin comentarios nuevos.",
           out)
     sent = []
-    out = run(["--approve", "--auto", "--findings", write("fa.json", [
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD,
+               "--findings", write("fa.json", [
         {"path": "app/models/user.rb", "line": 49,
          "body": "🔵 Conviene extraer el aviso a un método."}])], sent=sent)
     check("an --auto approval with findings keeps its usual body",
@@ -797,6 +802,58 @@ def test_blockers_lists_what_withholds_an_approval():
           data["resolution"] == "known" and data["openThreads"] == 3
           and data["changesRequested"] == ["revisor-ajeno"]
           and len(data["pendientes"]) == 3, out)
+
+
+# --- publishing only on the reviewed commit ----------------------------
+
+MOVED = "fedcba9" + "1" * 33
+
+
+def test_auto_requires_the_reviewed_sha():
+    sent = []
+    out = run(["--approve", "--auto"], sent=sent)
+    check("--auto without --reviewed-sha is refused before anything is read",
+          "--auto requires --reviewed-sha" in out and "EXIT 1" in out
+          and not sent, out)
+    out = run(["--approve", "--reviewed-sha", "abc1234"], sent=sent)
+    check("a short --reviewed-sha is refused",
+          "full 40-character sha" in out and "EXIT 1" in out and not sent, out)
+
+
+def test_a_moved_head_writes_nothing():
+    findings = write("fm.json", [{"path": "app/models/user.rb", "line": 49,
+                                  "body": FINDING_BODY}])
+    replies = write("rm.json", [{"in_reply_to": 111, "body": REPLY_BODY}])
+    for argv in (["--findings", findings, "--replies", replies,
+                  "--resolve", write("res_m.json", ["PRRT_ours"])],
+                 ["--approve", "--auto"]):
+        sent = []
+        out = run(argv + ["--reviewed-sha", HEAD], heads=[MOVED], sent=sent,
+                  threads={"PRRT_ours": thread()})
+        check(f"a head already moved at the start writes nothing, exit 5 ({argv[0]})",
+              not sent and "EXIT 5" in out
+              and "head moved: abc1234 → fedcba9" in out, out)
+
+
+def test_a_head_that_moves_mid_run_stops_the_next_write():
+    """The head is read before every write, not once at the start."""
+    replies = write("rm2.json", [{"in_reply_to": 111, "body": REPLY_BODY}])
+    sent = []
+    # start check, first reply's check: HEAD; the review's check: moved.
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD, "--replies", replies],
+              heads=[HEAD, HEAD, MOVED], sent=sent)
+    check("a push between the reply and the approval stops the approval",
+          sent == [{"reply": {"body": REPLY_BODY}}] and "EXIT 5" in out
+          and "already published before the move: reply to comment 111" in out, out)
+
+
+def test_commit_id_is_the_reviewed_sha():
+    sent = []
+    out = run(["--findings", write("fc.json", [{"path": "app/models/user.rb",
+                                                "line": 49, "body": FINDING_BODY}]),
+               "--reviewed-sha", HEAD], sent=sent)
+    check("the round's commit_id is --reviewed-sha",
+          len(sent) == 1 and sent[0]["commit_id"] == HEAD, out)
 
 
 def main():

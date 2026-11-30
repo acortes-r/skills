@@ -30,12 +30,18 @@ Invariants enforced here rather than left to the caller:
     re-review does not repost a comment whose code has since moved lines.
   * A thread is resolved only when it is still open and this account opened it
     with a severity marker.
+  * With --reviewed-sha, nothing is written unless the PR's head is still that
+    commit: the head is read over REST right before every write (the round, the
+    approval, each reply, each resolution), and a moved head stops the run with
+    exit 5 and `head moved: <old> → <new>`. The review's `commit_id` is always
+    --reviewed-sha, never the head read at publish time. --auto requires it.
 
 Usage:
-    post_review.py --repo owner/name --pr 123 \
+    post_review.py --repo owner/name --pr 123 [--reviewed-sha <sha>] \
         [--findings findings.json] [--replies replies.json] \
         [--summary summary.json] [--resolve resolve.json] [--dry-run]
-    post_review.py --repo owner/name --pr 123 --approve [--auto] \
+    post_review.py --repo owner/name --pr 123 --approve \
+        [--auto --reviewed-sha <sha>] \
         [--notes notes.json | --findings findings.json] [--replies replies.json] \
         [--summary summary.json] [--resolve resolve.json]
 
@@ -76,6 +82,9 @@ session refuses GraphQL, and falls back to REST comments with resolution
 unknown. A thread read through CCR has the id `comment:<root comment id>`, and
 --resolve resolves it through `ccr/comments/<id>/resolve`.
 
+Exit codes: 0 sent (or nothing to send), 1 refused or failed, 5 the head moved
+away from --reviewed-sha.
+
 Requires python3 and an authenticated GitHub CLI. Does not require jq.
 """
 
@@ -105,6 +114,11 @@ SEVERITY_WORDS = {
 }
 
 ROUND_PREFIX = "Ronda "
+
+# The head moved away from the commit that was reviewed. Distinct from 1 so an
+# unattended caller can tell "review again" from "something broke".
+HEAD_MOVED_EXIT = 5
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 HUNK = re.compile(r"^@@ .*?\+(\d+)")
 
@@ -330,6 +344,40 @@ def head_sha(repo, pr):
     return (data.get("head") or {}).get("sha", "")
 
 
+def guard_head(args):
+    """Stop before a write when the PR's head is no longer --reviewed-sha.
+
+    Read over REST every time, right before the write it protects, so a push
+    that lands mid-run stops whatever has not gone out yet. Fails closed: a
+    head that cannot be read stops the run too. Without --reviewed-sha there is
+    nothing to compare against and every write goes through.
+    """
+    reviewed = getattr(args, "reviewed_sha", None)
+    if not reviewed:
+        return
+    try:
+        head = (pull_request(args.repo, args.pr).get("head") or {}).get("sha", "")
+    except RuntimeError as err:
+        fail(f"could not read the head commit of PR #{args.pr} ({err}). "
+             "Nothing further sent.")
+    if head == reviewed:
+        return
+    print(f"post_review: head moved: {reviewed[:7]} → {(head or '?')[:7]}",
+          file=sys.stderr)
+    for item in getattr(args, "published", []):
+        print(f"post_review: already published before the move: {item}",
+              file=sys.stderr)
+    sys.exit(HEAD_MOVED_EXIT)
+
+
+def reviewed_head(args):
+    """The commit this round is about: --reviewed-sha, else the current head."""
+    if args.reviewed_sha:
+        guard_head(args)
+        return args.reviewed_sha
+    return head_sha(args.repo, args.pr)
+
+
 def viewer_login():
     """The login this run publishes as, or "" when it cannot be read."""
     try:
@@ -527,11 +575,13 @@ def send_replies(args, pending):
     """Post each reply on its thread. Returns how many failed."""
     failed = 0
     for reply in pending:
+        guard_head(args)
         endpoint = (f"repos/{args.repo}/pulls/{args.pr}/comments/"
                     f"{reply['in_reply_to']}/replies")
         try:
             gh(["api", endpoint, "--input", "-"],
                stdin=json.dumps({"body": reply["body"]}))
+            args.published.append(f"reply to comment {reply['in_reply_to']}")
         except RuntimeError as err:
             failed += 1
             print(f"post_review: reply to comment {reply['in_reply_to']} "
@@ -707,12 +757,14 @@ def resolve_thread(repo, pr, thread_id):
         "-F", f"id={thread_id}"])
 
 
-def resolve_threads(repo, pr, ids):
+def resolve_threads(args, ids):
     """Resolve each thread. Returns how many failed."""
     failed = 0
     for thread_id in ids:
+        guard_head(args)
         try:
-            resolve_thread(repo, pr, thread_id)
+            resolve_thread(args.repo, args.pr, thread_id)
+            args.published.append(f"resolved thread {thread_id}")
         except RuntimeError as err:
             failed += 1
             print(f"post_review: thread {thread_id} could not be resolved.\n{err}",
@@ -721,6 +773,7 @@ def resolve_threads(repo, pr, ids):
 
 
 def send_review(args, payload, label):
+    guard_head(args)
     try:
         response = gh(
             ["api", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--input", "-"],
@@ -732,7 +785,9 @@ def send_review(args, payload, label):
         print("post_review: payload kept for inspection:", file=sys.stderr)
         print(json.dumps(payload, indent=2, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)
-    return json.loads(response or "{}").get("html_url", "")
+    url = json.loads(response or "{}").get("html_url", "")
+    args.published.append(f"the {label}" + (f" ({url})" if url else ""))
+    return url
 
 
 # --- what withholds an approval -------------------------------------------
@@ -831,7 +886,7 @@ def run_approve(args):
 
     login = authenticated_login()
 
-    sha = head_sha(args.repo, args.pr)
+    sha = reviewed_head(args)
     everyone = all_reviews(args.repo, args.pr)
     reviews = our_reviews(args.repo, args.pr, login, everyone)
 
@@ -890,7 +945,7 @@ def run_approve(args):
     # never reads as closing a question nobody answered.
     failed = send_replies(args, pending_replies)
     url = send_review(args, payload, "approval")
-    failed += resolve_threads(args.repo, args.pr, threads)
+    failed += resolve_threads(args, threads)
     print(f"post_review: published as {APPROVE_EVENT} — {counters}")
     if url:
         print(f"post_review: {url}")
@@ -965,9 +1020,21 @@ def main():
     parser.add_argument("--approve", action="store_true",
                         help="approve a diff the caller found approvable")
     parser.add_argument("--auto", action="store_true",
-                        help="unattended run: an approval always carries its round line")
+                        help="unattended run: an approval always carries its round "
+                             "line; requires --reviewed-sha")
+    parser.add_argument("--reviewed-sha",
+                        help="full sha of the head commit the review read; no "
+                             "write goes out once the head moves off it")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    args.published = []
+
+    if args.auto and not args.reviewed_sha:
+        fail("--auto requires --reviewed-sha: an unattended run publishes only "
+             "on the commit it reviewed.")
+    if args.reviewed_sha and not FULL_SHA.match(args.reviewed_sha):
+        fail("--reviewed-sha takes the full 40-character sha, as `pr` prints "
+             "it in headSha.")
 
     if args.approve:
         if args.findings and args.notes:
@@ -1006,7 +1073,7 @@ def main():
     pending_replies, skipped_replies = unsent_replies(replies, replied)
     skipped += skipped_replies
 
-    sha = head_sha(args.repo, args.pr)
+    sha = reviewed_head(args)
     reviews = our_reviews(args.repo, args.pr, login)
     number = next_round(reviews)
     threads = resolvable_threads(args.repo, args.pr, resolve, login)
@@ -1048,7 +1115,7 @@ def main():
 
     url = send_review(args, payload, "review") if payload is not None else ""
 
-    failed = send_replies(args, pending_replies) + resolve_threads(args.repo, args.pr, threads)
+    failed = send_replies(args, pending_replies) + resolve_threads(args, threads)
 
     print(f"post_review: published as {REVIEW_EVENT} — {counters}")
     if url:

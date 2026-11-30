@@ -78,6 +78,9 @@ the review outcome.
   explicit go from the user.
 - One round per head commit. A round that would add nothing new at a commit
   that already carries one is not sent.
+- Everything published is about the commit reviewed. Every publisher run
+  passes `--reviewed-sha` with the `headSha` that step 1 read; the publisher
+  rereads the head before each write and sends nothing once it has moved.
 - A finding already published by an earlier run of this skill is never
   published again — not as a new comment, not as a reply, not reworded.
 - The question names exactly what a yes authorizes. A yes to publishing is not
@@ -144,6 +147,9 @@ GraphQL answers 403:
 python3 scripts/post_review.py pr --repo <owner>/<name> --pr <n>    # metadata, headSha, files
 python3 scripts/post_review.py diff --repo <owner>/<name> --pr <n>  # the diff
 ```
+
+Read `pr` before `diff`. Its `headSha` is the **reviewed sha**: the commit this
+whole run is about, passed to every publisher run in step 7.
 
 No `gh` available: continue on the local diff and record
 `reduced-context:no-gh` in the ledger. Steps 5 and 7 then cannot run; record
@@ -392,6 +398,7 @@ states what was sent, marked 🤖. A case that sends nothing keeps its 📭 line
 | summary-only round sent | 🤖 `Publiqué el resumen de la Ronda <R>. <Revisión parcial: <reason> \| Quedan <D> pendientes>.` |
 | approval refused, round sent as `COMMENT` | 🤖 `Publiqué la Ronda <R> con <N> comentarios, sin aprobar: <publisher's reason>.` |
 | only replies or resolutions sent | 🤖 `Respondí a <@autor> y cerré <K> hilos resueltos.` — whichever applies |
+| the head moved (exit 5) | 📭 `El PR avanzó de <old> a <new> mientras lo revisaba. No publiqué nada.` |
 | missing context or a publisher error | 📭 `Error: <reason>. No publiqué nada.` |
 
 ## Worked examples
@@ -481,6 +488,7 @@ Omit a flag whose file would be empty. Before every send:
 
 ```bash
 python3 scripts/post_review.py --repo <owner>/<name> --pr <n> \
+  --reviewed-sha <headSha> \
   [--approve] [--findings findings.json | --notes notes.json] \
   [--replies replies.json] [--summary summary.json] [--resolve resolve.json] \
   --dry-run   # inspect first, then the same command without it
@@ -507,6 +515,12 @@ The publisher validates every inline target against the diff, degrades an
 untargetable finding into the round body, skips anything already posted, and
 resolves only open threads this account opened with a severity marker.
 
+**Head moved.** The publisher exits 5 and prints `head moved: <old> → <new>`
+when the PR's head is no longer the reviewed sha, in the dry run or right
+before any write. Nothing further goes out: the new push has not been
+reviewed. Say so, name the two shas, and stop; the next run reviews the new
+head. Lines `already published before the move:` name what went out first.
+
 ### Auto mode
 
 `--auto` removes the wait for the user's go, and only that. The run is the one
@@ -514,9 +528,10 @@ the table above picks for the case, `--replies` and `--resolve` included; the go
 `reference/docs-only.md` and `reference/prior-reviews.md` ask for is likewise
 the verdict.
 
-Every `--approve` run under `--auto` also passes the publisher's own `--auto`:
-the approval then always carries its round line, at least
-`Ronda <R> (<short sha>). Sin comentarios nuevos.`, never an empty body.
+Every publisher run under `--auto` also passes the publisher's own `--auto`,
+which refuses to run without `--reviewed-sha`. An approval then always carries
+its round line, at least `Ronda <R> (<short sha>). Sin comentarios nuevos.`,
+never an empty body.
 
 1. Run the publisher with `--dry-run` and print what it prints, as in step 2.
 2. Dry run exits 0: run the same command without `--dry-run`.
@@ -529,7 +544,9 @@ the approval then always carries its round line, at least
    threads, a change request, unknown resolution), add those lines to
    `pendientes` in `--summary`: with no findings the round is `summary-only`.
    Never try another flag combination to get the approval through.
-4. Any other failure, in the dry run or the send: stop. Nothing further is
+4. Exit 5, in the dry run or the send: the head moved. Stop with action
+   `head-moved` and the publisher's `head moved: <old> → <new>` as `reason`.
+5. Any other failure, in the dry run or the send: stop. Nothing further is
    sent and the action is `error`. A send that exits 1 after printing
    `published as` did publish: report what it published, and name the failed
    replies or threads in `reason`.
@@ -563,6 +580,7 @@ report and after everything else, so another agent can read it:
 | `commented` | a `COMMENT` round with at least one new comment, the fallback of a refused approval, or only replies and resolutions with no review |
 | `summary-only` | a `COMMENT` round with no new comment: reduced coverage, findings on open threads, a refused docs-only approval, or an approval withheld by `blockers` (open threads, a change request, unknown resolution) |
 | `nothing-sent` | the publisher found a round or approval already at this head with nothing new, or the diff was empty |
+| `head-moved` | the publisher exited 5: the PR's head is no longer the reviewed sha. `reason` is `head moved: <old> → <new>`; whatever it printed as `already published before the move` is counted in `comments`, `replies`, `resolved` |
 | `error` | missing context, or the publisher failed before sending |
 
 After a run that sent no `COMMENT`, print the coverage line below the resumen
@@ -652,6 +670,7 @@ independent of session style.
 | `--auto` with `--local` | stop before reviewing and say they cannot be combined |
 | `--auto` and the publisher refuses the approval | send the same round as `COMMENT` without `--approve`; the refusal goes in `reason`; no other retry |
 | `--auto` and missing context (no `gh`, login unknown, no PR) | send nothing; `action: error` in the `review-result` block |
+| The publisher exits 5 (head moved) | send nothing more; name both shas; under `--auto`, `action: head-moved` |
 
 ## Scope boundaries
 
