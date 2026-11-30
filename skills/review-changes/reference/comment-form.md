@@ -132,10 +132,10 @@ aplica.
 
 Every review this skill publishes carries the round body, built by
 `scripts/post_review.py` from its inputs. One heading line, then up to three
-lists, each left out when empty:
+lists, each left out when empty, then what the approval still lacks:
 
 ```markdown
-Ronda 2 (a1b2c3d). 2 comentarios nuevos, ninguno bloquea el merge.
+Ronda 2 (a1b2c3d). 2 comentarios nuevos, 1 importante.
 
 Nuevos:
 - `app/models/booking.rb:42` — importante: el monto negativo pasa la validación
@@ -148,11 +148,18 @@ Resueltos desde la ronda anterior:
 Pendientes:
 - `app/models/seat.rb:77` — race condition al reservar el asiento (https://github.com/…)
 - `app/services/fare.rb:20` — redondeo con float, ya señalado por coderabbit (https://github.com/…)
+
+**Para aprobar falta:**
+- Resolver 1 comentario crítico/importante de esta ronda
+- CI en verde: falla `tests`
+- 2 hilos abiertos: `coderabbitai[bot]` (https://github.com/…), `revisor` (https://github.com/…)
 ```
 
 - The heading names the round, the head commit it reviewed, and the count of
-  new comments. The commit is the short sha, bare so GitHub links it. Nothing
-  new: `Sin comentarios nuevos.`; nothing in any list: `Sin comentarios.`
+  new comments: `N comentarios nuevos, M importantes` when M of them are 🔴 or
+  🟠, `ninguno bloquea el merge` only when every one is 🔵. The commit is the
+  short sha, bare so GitHub links it. Nothing new: `Sin comentarios nuevos.`;
+  nothing in any list: `Sin comentarios.`
   Reduced coverage adds `revisión parcial: <qué no corrió>` inside the same
   parentheses: `Ronda 2 (a1b2c3d, revisión parcial: security no corrió).`
 - Each item is `` `path:line` — `` and one clause, at the code's current line.
@@ -165,11 +172,21 @@ Pendientes:
   code confirms reads `no aplica: <the reason>`.
 - A `Pendientes` item carries the link to its thread, and `ya señalado por
   <source>` when the thread is someone else's.
+- `**Para aprobar falta:**` closes every round that does not approve, one line
+  per unmet criterion, in this order: `Resolver N comentarios
+  críticos/importantes de esta ronda`; `CI en verde: falla …` or `CI en verde:
+  sigue corriendo …`; `N hilos abiertos: <autor> (<link>), …` (anyone's, not
+  outdated; five at most, then `+N más`); `Cambios pedidos por @<login> sin
+  atender`; `Estado de los hilos sin verificar`. The publisher builds it from
+  the same reads that decide an approval (`blockers`, the CI of the sha). A
+  round held back only by 🔵 suggestions has no such list.
 
 ## Approve body
 
-An approval carries the same round body. With nothing new, nothing resolved and
-no notes, it goes in bare: the green check already says the code was reviewed.
+An approval carries the same round body, ending `✅ CI en verde · sin hilos
+abiertos · sin cambios pedidos`. With nothing new, nothing resolved and no
+notes, it goes in bare (no body at all) except under `--auto`: the green check
+already says the code was reviewed.
 
 A docs-only diff puts its notes after the heading, one line per note, each
 `path` · what is wrong, keeping its severity marker. No ```suggestion blocks:

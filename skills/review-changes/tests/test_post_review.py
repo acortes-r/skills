@@ -405,7 +405,7 @@ def test_approve_carries_a_suggestion_inline():
           and sole.get("body") == (
               "Ronda 1 (abc1234). 1 comentario nuevo, ninguno bloquea el merge.\n\n"
               "Nuevos:\n- `app/models/user.rb:51` — sugerencia: "
-              "Extrae el timeout a constante."),
+              "Extrae el timeout a constante.\n\n✅ CI en verde · sin hilos abiertos · sin cambios pedidos"),
           out)
 
 
@@ -422,7 +422,7 @@ def test_approve_with_resolved_threads_lists_them():
           review.get("event") == "APPROVE"
           and review.get("body") == ("Ronda 2 (abc1234). Sin comentarios nuevos.\n\n"
                                      "Resueltos desde la ronda anterior:\n"
-                                     "- `a.rb:1` — N+1")
+                                     "- `a.rb:1` — N+1\n\n✅ CI en verde · sin hilos abiertos · sin cambios pedidos")
           and {"resolve": "T1"} in sent, out)
 
 
@@ -800,7 +800,7 @@ def test_auto_approval_always_has_a_body():
     sent = []
     out = run(["--approve", "--auto", "--reviewed-sha", HEAD], sent=sent)
     check("an --auto approval with nothing to say still carries its round line",
-          len(sent) == 1 and sent[0].get("body") == "Ronda 1 (abc1234). Sin comentarios nuevos.",
+          len(sent) == 1 and sent[0].get("body") == "Ronda 1 (abc1234). Sin comentarios nuevos.\n\n✅ CI en verde · sin hilos abiertos · sin cambios pedidos",
           out)
     sent = []
     out = run(["--approve", "--auto", "--reviewed-sha", HEAD,
@@ -903,7 +903,8 @@ def test_red_ci_withholds_the_approval():
           len(sent) == 1 and sent[0]["event"] == "COMMENT"
           and sent[0]["commit_id"] == HEAD
           and body.startswith("Ronda 1 (abc1234). Sin comentarios")
-          and body.endswith("Listo para aprobar cuando el CI pase (ci/legacy, tests).")
+          and body.endswith("**Para aprobar falta:**\n"
+                            "- CI en verde: falla `ci/legacy`, `tests`")
           and "approval withheld: CI failure (ci/legacy, tests)" in out
           and "ci=failure" in out and "EXIT" not in out, out)
 
@@ -917,7 +918,9 @@ def test_pending_ci_withholds_the_approval():
     check("a pending CI turns it into a COMMENT round, suggestions inline",
           len(sent) == 1 and sent[0]["event"] == "COMMENT"
           and len(sent[0]["comments"]) == 1
-          and sent[0]["body"].endswith("Listo para aprobar cuando el CI pase (deploy-preview).")
+          and sent[0]["body"].endswith("**Para aprobar falta:**\n"
+                                       "- CI en verde: sigue corriendo `deploy-preview`")
+          and mod.waits_only_for_ci(sent[0]["body"])
           and "approval withheld: CI pending" in out, out)
     dry = run(["--approve", "--dry-run"],
               statuses=[{"context": "ci/legacy", "state": "pending"}])
@@ -937,7 +940,7 @@ def test_a_ci_wait_is_not_repeated_at_the_same_head():
     sent = []
     at_head = [{"state": "COMMENTED", "commit_id": HEAD, "user": OURS,
                 "body": "Ronda 1 (abc1234). Sin comentarios.\n\n"
-                        "Listo para aprobar cuando el CI pase (tests)."}]
+                        "**Para aprobar falta:**\n- CI en verde: sigue corriendo `tests`"}]
     out = run(["--approve"], reviews=at_head, sent=sent,
               checks=[run_check("tests", status="queued", conclusion=None)])
     check("a second run while CI still waits sends no second round",
@@ -1001,6 +1004,79 @@ def test_a_suggestion_round_keeps_our_approval():
               reviews=[dismissed], sent=sent)
     check("an approval already dismissed is not dismissed again",
           len(sent) == 1 and "dismiss=0" in out, out)
+
+
+# --- what a round lacks to be approved ---------------------------------
+
+
+def gaps_of(body):
+    _, _, tail = body.partition("**Para aprobar falta:**\n")
+    return [line[2:] for line in tail.splitlines() if line.startswith("- ")]
+
+
+def test_a_blocked_round_lists_every_gap_in_order():
+    sent = []
+    findings = write("fg.json", [{"path": "app/models/user.rb", "line": 49,
+                                  "body": FINDING_BODY},
+                                 {"path": "app/models/user.rb", "line": 50,
+                                  "body": "🔵 Conviene extraer el aviso a un método."}])
+    standing = [verdict("revisor-ajeno", "CHANGES_REQUESTED", "2026-01-03T10:00:00Z")]
+    out = run(["--findings", findings, "--reviewed-sha", HEAD], sent=sent,
+              reviews=standing, review_threads=OPEN_THEIRS,
+              checks=GREEN + [run_check("tests", conclusion="failure")])
+    body = sent[0]["body"] if sent else ""
+    check("a 🟠, red CI, open threads and a change request list in order",
+          body.startswith("Ronda 1 (abc1234). 2 comentarios nuevos, 1 importante.")
+          and gaps_of(body) == [
+              "Resolver 1 comentario crítico/importante de esta ronda",
+              "CI en verde: falla `tests`",
+              "3 hilos abiertos: `revisor-ajeno` (https://example.test/c/702), "
+              "`revisor-ajeno` (https://example.test/c/703), "
+              "`copilot-pull-request-reviewer[bot]` (https://example.test/c/701)",
+              "Cambios pedidos por @revisor-ajeno sin atender"]
+          and not mod.waits_only_for_ci(body), out)
+
+
+def test_pending_ci_alone_is_one_gap():
+    sent = []
+    out = run(["--summary", write("sg.json", {"resueltos": ["`a.rb:1` — N+1"]})],
+              sent=sent, checks=[run_check("tests", status="queued", conclusion=None)])
+    body = sent[0]["body"] if sent else ""
+    check("a round held only by a running CI has one gap",
+          gaps_of(body) == ["CI en verde: sigue corriendo `tests`"]
+          and mod.waits_only_for_ci(body), out)
+
+
+def test_more_than_five_threads_are_cut():
+    sent = []
+    many = [gql_thread(f"revisor-{n}", cid=710 + n) for n in range(7)]
+    out = run(["--summary", write("sm.json", {"resueltos": ["`a.rb:1` — N+1"]})],
+              sent=sent, review_threads=many)
+    gaps = gaps_of(sent[0]["body"]) if sent else []
+    check("more than five open threads list five and +N más",
+          len(gaps) == 1 and gaps[0].startswith("7 hilos abiertos: `revisor-0` (")
+          and gaps[0].count("https://example.test/c/") == 5
+          and gaps[0].endswith(", +2 más"), out)
+
+
+def test_only_suggestions_leave_no_gaps():
+    sent = []
+    findings = write("fs.json", [{"path": "app/models/user.rb", "line": 49,
+                                  "body": "🔵 Conviene extraer el aviso a un método."}])
+    out = run(["--findings", findings], sent=sent, checks=GREEN)
+    body = sent[0]["body"] if sent else ""
+    check("a round with only 🔵 says none blocks and lists no gaps",
+          "1 comentario nuevo, ninguno bloquea el merge." in body
+          and "Para aprobar falta" not in body, out)
+
+
+def test_unknown_resolution_is_a_gap():
+    sent = []
+    out = run(["--summary", write("su.json", {"resueltos": ["`a.rb:1` — N+1"]})],
+              sent=sent, graphql="error", comments=[])
+    gaps = gaps_of(sent[0]["body"]) if sent else []
+    check("thread resolution unknown is the last gap",
+          gaps == ["Estado de los hilos sin verificar"], out)
 
 
 def main():

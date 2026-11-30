@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires git. Pull-request features require an authenticated GitHub CLI (gh 2.40+). Host must provide file-read, grep, and shell tools.
 allowed-tools: Read, Grep, Glob, Bash, Agent
 metadata:
-  version: 0.11.0
+  version: 0.12.0
   review_event: COMMENT, or APPROVE when no 🔴 or 🟠 survives at full coverage and nothing on the PR withholds it (open threads, a standing change request, unknown thread resolution, CI red or pending)
   never_emits: REQUEST_CHANGES
   approves_only: after an explicit user go, or the skill's own verdict under --auto
@@ -76,8 +76,8 @@ the review outcome.
   this itself and refuses `--approve`; `post_review.py blockers` prints it.
 - No approval while the CI of the reviewed commit is red or still running, or
   cannot be read. The publisher reads it itself under `--approve` and sends the
-  round as `COMMENT` instead, ending `Listo para aprobar cuando el CI pase
-  (<checks>)`.
+  round as `COMMENT` instead, its `Para aprobar falta` list holding the CI
+  item (`CI en verde: falla …` or `CI en verde: sigue corriendo …`).
 - Never call `gh pr review --approve`, `--request-changes`, `gh pr merge`, or
   `gh pr close`. The one approval path is the publisher in step 7.
 - An approval of ours does not outlive a problem. A round that publishes a 🔴
@@ -552,8 +552,8 @@ run: the output says `approval still standing`.
 
 **CI.** An `--approve` run reads the CI of the reviewed sha. A check that
 failed or has not finished, or a CI it cannot read, withholds the approval: the
-same run sends the round as `COMMENT`, its body ending `Listo para aprobar
-cuando el CI pase (<checks>)`, prints `approval withheld: CI <state>
+same run sends the round as `COMMENT`, its `Para aprobar falta` list holding
+the one CI item, prints `approval withheld: CI <state>
 (<checks>)`, and exits 0. Nothing else to do: the next run after the CI settles
 approves. A second run while the CI still waits, with nothing new, sends no
 round.

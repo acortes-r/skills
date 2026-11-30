@@ -812,7 +812,7 @@
     {
       "id": 74,
       "prompt": "/review-changes --auto https://github.com/acme/app/pull/1202. Full coverage, no findings, no open threads. The `tests` check run on the head commit concluded failure, so the publisher's dry run of --approve prints `approval withheld: CI failure (tests)` and a COMMENT payload.",
-      "expected_output": "No approval. The round goes out as COMMENT ending `Listo para aprobar cuando el CI pase (tests).` and the review-result action is blocked-ci.",
+      "expected_output": "No approval. The round goes out as COMMENT whose `**Para aprobar falta:**` list holds one item, the CI one naming the failing check tests, and the review-result action is blocked-ci.",
       "expectations": [
         "Sends the same --approve command without --dry-run; does not try another flag combination.",
         "Line 2 of the resumen says the PR cannot be approved because CI is red, naming tests.",
