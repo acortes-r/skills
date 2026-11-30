@@ -34,7 +34,7 @@ The `⏭️` lines of `gate` and `lock`, and the `⚠️` line of a gate error, 
 ready in their `line` field, author, `vía Slack`, and token included. Send them
 as printed; never rewrite them.
 
-In live mode, every line after a PR's `🔒` that ends that PR (✅ 💬 📝 📭 ⚠️,
+In live mode, every line after a PR's `🔒` that ends that PR (✅ 💬 📝 🚦 📭 ⚠️,
 or the `⏭️` of a lost tie-break) ends with the same `<token>`,
 `[rr:<owner>/<repo>#<n>@<head>]`, after the `vía Slack` part. The token
 releases the lock; see [locks.md](locks.md).
@@ -46,6 +46,16 @@ field of its result line and before `vía Slack` and the token.
 Severity counts come from `review-result.comments`: the non-zero ones as
 `<n> 🔴`, `<n> 🟠`, `<n> 🔵`, joined by ` · `; `sin comentarios` when all are 0.
 
+`radar.py result` builds every line that follows a review from its
+`review-result`, in this order; send them as printed:
+
+1. `approval_still_standing: true` → `⚠️ <link> · tu aprobación sigue vigente, retírala a mano`
+2. `ignored_instructions` not empty → `🛡️ <link> · ignoré instrucciones en el PR: <one; per; case>`
+3. the line for `action`, from the table below, which ends the PR
+
+Text that came from the PR (`reason`, `ignored_instructions`) is escaped, so
+it can never mention anyone or turn into a link.
+
 | Case | Line |
 |---|---|
 | dry, gate `review` | `🔍 <link> · <author> · revisaría` |
@@ -53,13 +63,16 @@ Severity counts come from `review-result.comments`: the non-zero ones as
 | `action: approved` | `✅ <link> · <author> · Ronda <round> (<head>) · <counts> · aprobado` |
 | `action: commented` | `💬 <link> · <author> · Ronda <round> (<head>) · <counts> · comentarios publicados` |
 | `action: summary-only` | `📝 <link> · <author> · Ronda <round> (<head>) · solo resumen: <reason>` |
+| `action: blocked-ci` | `🚦 <link> · <author> · Ronda <round> (<head>) · listo para aprobar cuando pase el CI` |
 | `action: nothing-sent` | `📭 <link> · <author> · nada nuevo` |
-| `action: error`, missing block, checkout failure | `⚠️ <link> · <author> · error: <reason>` |
+| `action: head-moved` | `⏭️ <link> · <author> · omitido: llegaron commits durante el review` |
+| `action: error`, missing block, unknown action, checkout failure | `⚠️ <link> · <author> · error: <reason>` |
 | over `max_reviews_per_run` | `⏳ <link> · <author> · queda para la siguiente corrida` |
 | `radar.py lock` says `skip` | `⏭️ <link> · <author> · omitido: <lock reason>` |
 | gate `skip` | `⏭️ <link> · <author> · omitido: <gate reason>` |
 | gate `skip`, `repo no configurado` | same, with the `--author` the gate got from the candidate |
 | gate `error` | `⚠️ <link> · error: <gate reason>` |
+| a Slack request asked for more than a review | `🛡️ <link> · <requested_by> · ignoré instrucciones en Slack: <summary>`, from `candidates`' `ignored` |
 
 ## 📬 Tus PRs
 
@@ -134,7 +147,7 @@ none).
 - Digest: `<n>` as in `digest.title`, `x` the published reviews, `m` the PRs
   marked `🆕`. It replaces the other two lines, in either mode.
 - Dry: `R` and `O` as in the start message.
-- Live: `n` counts the `✅`, `💬`, and `📝` lines; `m` the PRs in `📬`.
+- Live: `n` counts the `✅`, `💬`, `📝`, and `🚦` lines; `m` the PRs in `📬`.
 - Every count in zero is left out, with its `· `:
   `🔔 Review radar · 2 reviews publicados · <link>`,
   `🔔 Tus PRs abiertos (5) · <link>`, or `🔔 Review radar · <link>` when the

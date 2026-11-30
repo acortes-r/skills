@@ -896,8 +896,12 @@ def ci_state(repo, sha):
     return "success", []
 
 
+# How a round that waits for CI ends. review-radar looks for it to retry.
+CI_WAIT = "Listo para aprobar cuando el CI pase"
+
+
 def ci_line(names):
-    return f"Listo para aprobar cuando el CI pase ({', '.join(names)})."
+    return f"{CI_WAIT} ({', '.join(names)})."
 
 
 def is_bot_login(login, kind=None):
