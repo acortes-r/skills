@@ -684,7 +684,11 @@ def test_gate_ignores_thread_replies():
 
 
 CI_WAIT_BODY = (f"Ronda 1 ({HEAD[:7]}). Sin comentarios.\n\n"
-                "Listo para aprobar cuando el CI pase (tests).")
+                "**Para aprobar falta:**\n- CI en verde: sigue corriendo `tests`")
+MORE_GAPS_BODY = (f"Ronda 1 ({HEAD[:7]}). 1 comentario nuevo, 1 importante.\n\n"
+                  "**Para aprobar falta:**\n"
+                  "- Resolver 1 comentario crítico/importante de esta ronda\n"
+                  "- CI en verde: sigue corriendo `tests`")
 
 
 def ci_routes(checks, statuses=()):
@@ -713,6 +717,10 @@ def test_gate_retries_a_round_that_waits_for_ci():
           data["decision"] == "skip" and data["reason"] == f"CI rojo en {HEAD[:7]}", data)
     data, _ = gate(gate_routes(pull(), [review("yo-ficticio", commit=HEAD)]))
     check("any other round of mine at the head is still ya revisado",
+          data["reason"] == f"ya revisado en {HEAD[:7]}", data)
+    blocked = [review("yo-ficticio", commit=HEAD, body=MORE_GAPS_BODY)]
+    data, _ = gate({**gate_routes(pull(), blocked), **ci_routes(queued)})
+    check("a round with more than the CI missing is not retried",
           data["reason"] == f"ya revisado en {HEAD[:7]}", data)
 
 

@@ -673,9 +673,10 @@ EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
 def waits_for_ci(review):
     """True for a round of mine that review-changes sent as COMMENT instead of
-    approving, because the CI had not passed (its blocked-ci result)."""
+    approving only because the CI had not passed (its blocked-ci result): its
+    `Para aprobar falta` list holds the CI item and nothing else."""
     return (review.get("state") == "COMMENTED"
-            and post_review().CI_WAIT in (review.get("body") or ""))
+            and post_review().waits_only_for_ci(review.get("body") or ""))
 
 
 def skip_line(link, author, reason, requested_by=None, token=None):
