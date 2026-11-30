@@ -660,6 +660,39 @@ def test_gate_ignores_thread_replies():
           and "#" not in data["reason"], data)
 
 
+CI_WAIT_BODY = (f"Ronda 1 ({HEAD[:7]}). Sin comentarios.\n\n"
+                "Listo para aprobar cuando el CI pase (tests).")
+
+
+def ci_routes(checks, statuses=()):
+    return {f"repos/acme/tienda-pagos/commits/{HEAD}/check-runs": {"check_runs": checks},
+            f"repos/acme/tienda-pagos/commits/{HEAD}/status":
+                {"state": "pending", "statuses": list(statuses)}}
+
+
+def test_gate_retries_a_round_that_waits_for_ci():
+    waiting = [review("yo-ficticio", commit=HEAD, body=CI_WAIT_BODY)]
+    green = [{"name": "tests", "status": "completed", "conclusion": "success",
+              "completed_at": "2026-03-10T15:50:00Z"}]
+    data, _ = gate({**gate_routes(pull(), waiting), **ci_routes(green)})
+    check("blocked-ci at the same sha is retried once CI is green",
+          data["decision"] == "review" and data["reason"] == f"CI terminó en {HEAD[:7]}",
+          data)
+    queued = [{"name": "tests", "status": "queued", "conclusion": None}]
+    data, _ = gate({**gate_routes(pull(), waiting), **ci_routes(queued)})
+    check("blocked-ci at the same sha is retried while CI has not finished",
+          data["decision"] == "review"
+          and data["reason"] == f"CI pendiente en {HEAD[:7]}", data)
+    red = [{"name": "tests", "status": "completed", "conclusion": "failure",
+            "completed_at": "2026-03-10T15:50:00Z"}]
+    data, _ = gate({**gate_routes(pull(), waiting), **ci_routes(red)})
+    check("a finished red CI waits for a push or a rerun",
+          data["decision"] == "skip" and data["reason"] == f"CI rojo en {HEAD[:7]}", data)
+    data, _ = gate(gate_routes(pull(), [review("yo-ficticio", commit=HEAD)]))
+    check("any other round of mine at the head is still ya revisado",
+          data["reason"] == f"ya revisado en {HEAD[:7]}", data)
+
+
 def test_gate_uses_latest_review():
     reviews = [review("yo-ficticio", commit=HEAD, at="2026-03-08T10:00:00Z"),
                review("yo-ficticio", commit=OLD, at="2026-03-09T10:00:00Z")]

@@ -87,6 +87,10 @@ an author outside my team I never reviewed (GitHub requests only), draft, a
 head I already reviewed, and new commits that are only merges from the base.
 The author rule goes before draft, so a draft's reason says whether it will be
 reviewed once it is ready. A reply on a thread does not count as a review.
+A round of mine that held its approval for CI (`blocked-ci`) does not count
+as reviewing that head: the gate retries it at the same sha while the CI is
+pending or once it is green, and skips it with `CI rojo en <sha>` while it is
+red.
 
 In live mode, a **lock** keeps two overlapping runs off the same PR. Before
 reviewing, a run posts `🔒 revisando … [rr:<owner>/<repo>#<n>@<sha>]` in its

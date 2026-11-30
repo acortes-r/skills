@@ -640,6 +640,15 @@ def decide(cfg, ref, source):
         return "review", "primera revisión", summary
     head = (pr.get("head") or {}).get("sha") or ""
     last = mine[-1].get("commit_id") or ""
+    if last == head and waits_for_ci(mine[-1]):
+        # A round that held its approval for CI is not done: retry at the same
+        # head until the CI finishes. A red CI needs a push or a rerun first.
+        state, _ = ci_state(owner, repo, head, EPOCH)
+        if state == "failure":
+            return "skip", f"CI rojo en {head[:7]}", summary
+        if state == "pending":
+            return "review", f"CI pendiente en {head[:7]}", summary
+        return "review", f"CI terminó en {head[:7]}", summary
     if last == head:
         return "skip", f"ya revisado en {head[:7]}", summary
     try:
@@ -650,6 +659,16 @@ def decide(cfg, ref, source):
     if commits and all(len(c.get("parents") or []) > 1 for c in commits):
         return "skip", "solo merges de la base", summary
     return "review", f"commits nuevos desde {last[:7]}", summary
+
+
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def waits_for_ci(review):
+    """True for a round of mine that review-changes sent as COMMENT instead of
+    approving, because the CI had not passed (its blocked-ci result)."""
+    return (review.get("state") == "COMMENTED"
+            and post_review().CI_WAIT in (review.get("body") or ""))
 
 
 def skip_line(link, author, reason, requested_by=None, token=None):
