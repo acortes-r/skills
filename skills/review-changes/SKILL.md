@@ -134,7 +134,7 @@ Its output is required input for steps 3, 4, and 8.
 ## Step 1 — Resolve target and diff
 
 Read the argument text. Take out `--local`, `--out <path>`, `--depth full`,
-and `--auto` first: they pick the mode, not the target. Then resolve exactly one
+`--auto`, and `--reviewed-sha <sha>` first: they pick the mode, not the target. Then resolve exactly one
 target:
 
 | Argument | Target |
@@ -166,6 +166,12 @@ python3 scripts/post_review.py diff --repo <owner>/<name> --pr <n>  # the diff
 
 Read `pr` before `diff`. Its `headSha` is the **reviewed sha**: the commit this
 whole run is about, passed to every publisher run in step 7.
+
+A caller that already chose the commit (review-radar passes the head its gate
+read) passes it as `--reviewed-sha <full sha>`: that is the reviewed sha. When
+`pr`'s `headSha` differs from it, the head moved before the review began: send
+nothing and stop as the publisher's exit 5 does in step 7 — under `--auto`,
+`action: head-moved`, `reason: head moved: <given> → <headSha>`.
 
 No `gh` available: continue on the local diff and record
 `reduced-context:no-gh` in the ledger. Steps 5 and 7 then cannot run; record
