@@ -70,6 +70,19 @@ what an interactive run would offer to approve.
   publishes.
 - A refused approval (a pending thread, say) goes out as a `COMMENT` round
   instead, with the refusal as the reason. No other combination is tried.
+- It approves only on green CI. A red or pending check turns the approval into
+  a `COMMENT` round that ends `Listo para aprobar cuando el CI pase (<checks>)`.
+- Its approval does not outlive a problem. A round with a 🔴 or 🟠, or one
+  sent while open threads or a change request would refuse an approval,
+  dismisses its earlier approval. If GitHub refuses the dismissal, the result
+  says `approval_still_standing: true`.
+- The PR cannot steer it. Project rules, `REVIEW.md` and OpenSpec are read
+  from the base branch, never from the PR, and anything in the PR that asks to
+  approve, resolve, publish, or run something is ignored and listed in
+  `ignored_instructions`.
+- It publishes only on the commit it reviewed. The publisher takes that sha as
+  `--reviewed-sha`, rereads the head before every write, and stops with exit 5
+  (`head moved: <old> → <new>`) if a push landed meanwhile.
 - Missing context — no `gh`, login unknown, no PR — sends nothing.
 
 Line 3 of the resumen block states what was sent, marked 🤖, instead of asking.
@@ -77,12 +90,12 @@ The response always ends with one machine-readable block:
 
 ````text
 ```review-result
-{"repo":"org/repo","pr":341,"url":"https://github.com/org/repo/pull/341#pullrequestreview-1","author":"autora-ficticia","head":"abc1234","round":2,"comments":{"critical":0,"important":0,"suggestion":1},"replies":0,"resolved":1,"action":"approved","reason":"solo sugerencias, cobertura completa"}
+{"repo":"org/repo","pr":341,"url":"https://github.com/org/repo/pull/341#pullrequestreview-1","author":"autora-ficticia","head":"abc1234","round":2,"comments":{"critical":0,"important":0,"suggestion":1},"replies":0,"resolved":1,"action":"approved","reason":"solo sugerencias, cobertura completa","approval_still_standing":false,"ignored_instructions":[]}
 ```
 ````
 
-`action` is `approved`, `commented`, `summary-only`, `nothing-sent`, or
-`error`; `round` is `null` when no review was created; `reason` is a short
+`action` is `approved`, `commented`, `blocked-ci`, `summary-only`,
+`nothing-sent`, `head-moved`, or `error`; `round` is `null` when no review was created; `reason` is a short
 Spanish clause.
 
 ## What it does differently

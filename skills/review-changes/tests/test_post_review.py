@@ -40,7 +40,7 @@ DIFF = """--- a/app/models/user.rb
 
 FINDING_BODY = "🟠 `user` puede ser nil — `find_by` devuelve nil."
 REPLY_BODY = "El retry viene del webhook, no del cliente."
-HEAD = "abc1234def5678"
+HEAD = "abc1234def5678" + "0" * 26
 PULL = {"number": 1, "title": "Agrega avisos de reserva", "body": "",
         "user": {"login": "autora-ficticia", "type": "User"}, "draft": False,
         "base": {"ref": "main"}, "head": {"ref": "feat/avisos", "sha": HEAD},
@@ -68,15 +68,21 @@ BLOCKED = ("gh: GitHub GraphQL is not available from Claude Code sessions; "
 
 
 def run(argv, comments=None, reviews=None, sent=None, threads=None,
-        graphql="ok", review_threads=None, ccr=None, sub=None, user="ok"):
+        graphql="ok", review_threads=None, ccr=None, sub=None, user="ok",
+        heads=None, checks=None, statuses=None, ci="ok", dismiss="ok"):
     """Run main() with a stubbed gh. Returns everything it printed.
 
     `graphql` is "ok", "blocked" (the cloud-session 403), or "error". `ccr` is
     the `ccr/review_threads` answer; None makes that route fail. `gh auth
     status` always fails, as in a cloud session; `user="fails"` makes
-    `gh api user` fail too.
+    `gh api user` fail too. `heads` is the head sha each read of the PR
+    returns in turn, the last one repeating; by default it is always HEAD.
+    `checks` and `statuses` are the CI of the head: check runs and commit
+    statuses, none by default; `ci="fails"` makes reading them fail.
+    `dismiss="fails"` makes GitHub reject a dismissal.
     """
     sent = sent if sent is not None else []
+    heads = list(heads or [HEAD])
 
     def fake_gh(args, stdin=None):
         if args[:2] == ["auth", "status"]:
@@ -104,10 +110,25 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
         if "--paginate" in args:
             raise AssertionError(f"--paginate breaks in cloud sessions: {args!r}")
         endpoint = next(a for a in args[1:] if not a.startswith("-")
-                        and a not in ("POST", "Accept: application/vnd.github.diff"))
+                        and a not in ("POST", "PUT",
+                                      "Accept: application/vnd.github.diff"))
         endpoint, _, query = endpoint.partition("?")
         if "page=" in query and "page=1" not in query.split("&"):
             return "[]"  # a single page of fixtures
+        if "/commits/" in endpoint:
+            if ci == "fails":
+                raise RuntimeError("gh: Resource not accessible (HTTP 403)")
+            if endpoint.endswith("/check-runs"):
+                return json.dumps({"total_count": len(checks or []),
+                                   "check_runs": checks or []})
+            if endpoint.endswith("/status"):
+                return json.dumps({"state": "success", "statuses": statuses or []})
+        if endpoint.endswith("/dismissals"):
+            if dismiss == "fails":
+                raise RuntimeError("gh: Can not dismiss a review on a protected "
+                                   "branch (HTTP 422)")
+            sent.append({"dismiss": int(endpoint.split("/")[-2]), **json.loads(stdin)})
+            return "{}"
         if endpoint.endswith("/ccr/review_threads"):
             if ccr is None:
                 raise RuntimeError("gh: Not Found (HTTP 404)")
@@ -118,7 +139,8 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
         if endpoint == "repos/o/n/pulls/1":
             if "Accept: application/vnd.github.diff" in args:
                 return DIFF
-            return json.dumps(PULL)
+            sha = heads.pop(0) if len(heads) > 1 else heads[0]
+            return json.dumps({**PULL, "head": {**PULL["head"], "sha": sha}})
         if endpoint.endswith("/files"):
             return json.dumps([{"filename": "app/models/user.rb"}])
         if endpoint.startswith("repos/o/n/issues/"):
@@ -776,12 +798,13 @@ def test_approve_refuses_unknown_resolution():
 
 def test_auto_approval_always_has_a_body():
     sent = []
-    out = run(["--approve", "--auto"], sent=sent)
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], sent=sent)
     check("an --auto approval with nothing to say still carries its round line",
           len(sent) == 1 and sent[0].get("body") == "Ronda 1 (abc1234). Sin comentarios nuevos.",
           out)
     sent = []
-    out = run(["--approve", "--auto", "--findings", write("fa.json", [
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD,
+               "--findings", write("fa.json", [
         {"path": "app/models/user.rb", "line": 49,
          "body": "🔵 Conviene extraer el aviso a un método."}])], sent=sent)
     check("an --auto approval with findings keeps its usual body",
@@ -797,6 +820,187 @@ def test_blockers_lists_what_withholds_an_approval():
           data["resolution"] == "known" and data["openThreads"] == 3
           and data["changesRequested"] == ["revisor-ajeno"]
           and len(data["pendientes"]) == 3, out)
+
+
+# --- publishing only on the reviewed commit ----------------------------
+
+MOVED = "fedcba9" + "1" * 33
+
+
+def test_auto_requires_the_reviewed_sha():
+    sent = []
+    out = run(["--approve", "--auto"], sent=sent)
+    check("--auto without --reviewed-sha is refused before anything is read",
+          "--auto requires --reviewed-sha" in out and "EXIT 1" in out
+          and not sent, out)
+    out = run(["--approve", "--reviewed-sha", "abc1234"], sent=sent)
+    check("a short --reviewed-sha is refused",
+          "full 40-character sha" in out and "EXIT 1" in out and not sent, out)
+
+
+def test_a_moved_head_writes_nothing():
+    findings = write("fm.json", [{"path": "app/models/user.rb", "line": 49,
+                                  "body": FINDING_BODY}])
+    replies = write("rm.json", [{"in_reply_to": 111, "body": REPLY_BODY}])
+    for argv in (["--findings", findings, "--replies", replies,
+                  "--resolve", write("res_m.json", ["PRRT_ours"])],
+                 ["--approve", "--auto"]):
+        sent = []
+        out = run(argv + ["--reviewed-sha", HEAD], heads=[MOVED], sent=sent,
+                  threads={"PRRT_ours": thread()})
+        check(f"a head already moved at the start writes nothing, exit 5 ({argv[0]})",
+              not sent and "EXIT 5" in out
+              and "head moved: abc1234 → fedcba9" in out, out)
+
+
+def test_a_head_that_moves_mid_run_stops_the_next_write():
+    """The head is read before every write, not once at the start."""
+    replies = write("rm2.json", [{"in_reply_to": 111, "body": REPLY_BODY}])
+    sent = []
+    # start check, first reply's check: HEAD; the review's check: moved.
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD, "--replies", replies],
+              heads=[HEAD, HEAD, MOVED], sent=sent)
+    check("a push between the reply and the approval stops the approval",
+          sent == [{"reply": {"body": REPLY_BODY}}] and "EXIT 5" in out
+          and "already published before the move: reply to comment 111" in out, out)
+
+
+def test_commit_id_is_the_reviewed_sha():
+    sent = []
+    out = run(["--findings", write("fc.json", [{"path": "app/models/user.rb",
+                                                "line": 49, "body": FINDING_BODY}]),
+               "--reviewed-sha", HEAD], sent=sent)
+    check("the round's commit_id is --reviewed-sha",
+          len(sent) == 1 and sent[0]["commit_id"] == HEAD, out)
+
+
+# --- CI withholds an approval ------------------------------------------
+
+
+def run_check(name, status="completed", conclusion="success"):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+GREEN = [run_check("build"), run_check("lint", conclusion="skipped")]
+
+
+def test_green_ci_approves():
+    sent = []
+    out = run(["--approve"], checks=GREEN, sent=sent)
+    check("a green CI lets the approval through",
+          len(sent) == 1 and sent[0]["event"] == "APPROVE"
+          and "approval withheld" not in out, out)
+
+
+def test_red_ci_withholds_the_approval():
+    sent = []
+    checks = GREEN + [run_check("tests", conclusion="failure")]
+    statuses = [{"context": "ci/legacy", "state": "error"}]
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], checks=checks,
+              statuses=statuses, sent=sent)
+    body = sent[0]["body"] if sent else ""
+    check("a red CI turns the approval into a COMMENT round with the CI line",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and sent[0]["commit_id"] == HEAD
+          and body.startswith("Ronda 1 (abc1234). Sin comentarios")
+          and body.endswith("Listo para aprobar cuando el CI pase (ci/legacy, tests).")
+          and "approval withheld: CI failure (ci/legacy, tests)" in out
+          and "ci=failure" in out and "EXIT" not in out, out)
+
+
+def test_pending_ci_withholds_the_approval():
+    sent = []
+    checks = GREEN + [run_check("deploy-preview", status="in_progress", conclusion=None)]
+    findings = write("fci.json", [{"path": "app/models/user.rb", "line": 49,
+                                   "body": "🔵 Conviene extraer el aviso a un método."}])
+    out = run(["--approve", "--findings", findings], checks=checks, sent=sent)
+    check("a pending CI turns it into a COMMENT round, suggestions inline",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and len(sent[0]["comments"]) == 1
+          and sent[0]["body"].endswith("Listo para aprobar cuando el CI pase (deploy-preview).")
+          and "approval withheld: CI pending" in out, out)
+    dry = run(["--approve", "--dry-run"],
+              statuses=[{"context": "ci/legacy", "state": "pending"}])
+    check("the dry run shows the withheld approval before anything is sent",
+          '"event": "COMMENT"' in dry and "approve=blocked-ci" in dry, dry)
+
+
+def test_unreadable_ci_withholds_the_approval():
+    sent = []
+    out = run(["--approve"], ci="fails", sent=sent)
+    check("a CI that cannot be read withholds the approval",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and "no se pudo leer el CI" in sent[0]["body"], out)
+
+
+def test_a_ci_wait_is_not_repeated_at_the_same_head():
+    sent = []
+    at_head = [{"state": "COMMENTED", "commit_id": HEAD, "user": OURS,
+                "body": "Ronda 1 (abc1234). Sin comentarios.\n\n"
+                        "Listo para aprobar cuando el CI pase (tests)."}]
+    out = run(["--approve"], reviews=at_head, sent=sent,
+              checks=[run_check("tests", status="queued", conclusion=None)])
+    check("a second run while CI still waits sends no second round",
+          not sent and "No review created" in out and "EXIT" not in out, out)
+
+
+# --- retracting our approval ------------------------------------------
+
+OUR_APPROVAL = {"id": 9001, "state": "APPROVED", "commit_id": "0ld" + "0" * 37,
+                "user": OURS, "body": "Ronda 1 (0ld0000). Sin comentarios nuevos.",
+                "submitted_at": "2026-01-02T10:00:00Z"}
+
+
+def test_an_important_finding_retracts_our_approval():
+    sent = []
+    findings = write("fd.json", [{"path": "app/models/user.rb", "line": 49,
+                                  "body": FINDING_BODY}])
+    out = run(["--findings", findings, "--reviewed-sha", HEAD],
+              reviews=[OUR_APPROVAL], sent=sent)
+    dismissals = [item for item in sent if "dismiss" in item]
+    check("a round with a 🟠 dismisses our standing approval after it is out",
+          len(sent) == 2 and sent[0].get("event") == "COMMENT"
+          and dismissals == [{"dismiss": 9001, "event": "DISMISS",
+                              "message": "Retiro mi aprobación: la Ronda 2 encontró "
+                                         "un problema crítico o importante. "
+                                         "https://example.test/r/1"}]
+          and "dismiss=1" in out and "EXIT" not in out, out)
+
+
+def test_a_rejected_dismissal_leaves_the_approval_standing():
+    sent = []
+    findings = write("fd2.json", [{"path": "app/models/user.rb", "line": 49,
+                                   "body": FINDING_BODY}])
+    out = run(["--findings", findings], reviews=[OUR_APPROVAL], sent=sent,
+              dismiss="fails")
+    check("a dismissal GitHub rejects does not fail the run",
+          len(sent) == 1 and sent[0].get("event") == "COMMENT"
+          and "approval still standing" in out and "EXIT" not in out, out)
+
+
+def test_open_threads_retract_our_approval():
+    sent = []
+    out = run(["--summary", write("sd.json", {"pendientes": ["`revisor-ajeno`: x"]})],
+              reviews=[OUR_APPROVAL], review_threads=OPEN_THEIRS, sent=sent)
+    check("a summary round while threads are open dismisses our approval",
+          [item.get("dismiss") for item in sent] == [None, 9001]
+          and "tiene pendientes que impiden aprobar" in sent[-1]["message"], out)
+
+
+def test_a_suggestion_round_keeps_our_approval():
+    sent = []
+    findings = write("fd3.json", [{"path": "app/models/user.rb", "line": 49,
+                                   "body": "🔵 Conviene extraer el aviso a un método."}])
+    out = run(["--findings", findings], reviews=[OUR_APPROVAL], sent=sent)
+    check("a round with only 🔵 and nothing open keeps our approval",
+          len(sent) == 1 and "dismiss=0" in out, out)
+    sent = []
+    dismissed = {**OUR_APPROVAL, "state": "DISMISSED"}
+    out = run(["--findings", write("fd4.json", [{"path": "app/models/user.rb",
+                                                 "line": 49, "body": FINDING_BODY}])],
+              reviews=[dismissed], sent=sent)
+    check("an approval already dismissed is not dismissed again",
+          len(sent) == 1 and "dismiss=0" in out, out)
 
 
 def main():

@@ -15,6 +15,11 @@ Invariants enforced here rather than left to the caller:
     CHANGES_REQUESTED, or while thread resolution is unknown. `blockers`
     prints the `pendientes` lines for the summary-only round that goes out
     instead.
+  * --approve reads the CI of the reviewed commit (check runs and commit
+    statuses). While any check failed or has not finished, it does not approve:
+    the round goes out as COMMENT, ending `Listo para aprobar cuando el CI pase
+    (<checks>)`, and the output says `approval withheld: CI <state>`. A CI that
+    cannot be read withholds it too.
   * The same head commit is never approved twice, and never gets two round
     summaries.
   * Every review body opens with its round and the head commit it reviewed,
@@ -30,12 +35,24 @@ Invariants enforced here rather than left to the caller:
     re-review does not repost a comment whose code has since moved lines.
   * A thread is resolved only when it is still open and this account opened it
     with a severity marker.
+  * A COMMENT round that publishes a 🔴 or 🟠, or goes out while an approval
+    would be refused (an open thread, a standing CHANGES_REQUESTED), retracts
+    this account's standing approvals once it is out: each is dismissed with a
+    one-line message linking the round. A dismissal GitHub rejects (a
+    protected branch, say) is not fatal: the output says `approval still
+    standing`.
+  * With --reviewed-sha, nothing is written unless the PR's head is still that
+    commit: the head is read over REST right before every write (the round, the
+    approval, each reply, each resolution), and a moved head stops the run with
+    exit 5 and `head moved: <old> → <new>`. The review's `commit_id` is always
+    --reviewed-sha, never the head read at publish time. --auto requires it.
 
 Usage:
-    post_review.py --repo owner/name --pr 123 \
+    post_review.py --repo owner/name --pr 123 [--reviewed-sha <sha>] \
         [--findings findings.json] [--replies replies.json] \
         [--summary summary.json] [--resolve resolve.json] [--dry-run]
-    post_review.py --repo owner/name --pr 123 --approve [--auto] \
+    post_review.py --repo owner/name --pr 123 --approve \
+        [--auto --reviewed-sha <sha>] \
         [--notes notes.json | --findings findings.json] [--replies replies.json] \
         [--summary summary.json] [--resolve resolve.json]
 
@@ -76,6 +93,9 @@ session refuses GraphQL, and falls back to REST comments with resolution
 unknown. A thread read through CCR has the id `comment:<root comment id>`, and
 --resolve resolves it through `ccr/comments/<id>/resolve`.
 
+Exit codes: 0 sent (or nothing to send), 1 refused or failed, 5 the head moved
+away from --reviewed-sha.
+
 Requires python3 and an authenticated GitHub CLI. Does not require jq.
 """
 
@@ -105,6 +125,16 @@ SEVERITY_WORDS = {
 }
 
 ROUND_PREFIX = "Ronda "
+
+# Check-run conclusions. Red is a failure; anything neither red nor OK
+# (`stale`, a run still queued) has not finished.
+CI_RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
+CI_OK = {"success", "neutral", "skipped"}
+
+# The head moved away from the commit that was reviewed. Distinct from 1 so an
+# unattended caller can tell "review again" from "something broke".
+HEAD_MOVED_EXIT = 5
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 HUNK = re.compile(r"^@@ .*?\+(\d+)")
 
@@ -330,6 +360,40 @@ def head_sha(repo, pr):
     return (data.get("head") or {}).get("sha", "")
 
 
+def guard_head(args):
+    """Stop before a write when the PR's head is no longer --reviewed-sha.
+
+    Read over REST every time, right before the write it protects, so a push
+    that lands mid-run stops whatever has not gone out yet. Fails closed: a
+    head that cannot be read stops the run too. Without --reviewed-sha there is
+    nothing to compare against and every write goes through.
+    """
+    reviewed = getattr(args, "reviewed_sha", None)
+    if not reviewed:
+        return
+    try:
+        head = (pull_request(args.repo, args.pr).get("head") or {}).get("sha", "")
+    except RuntimeError as err:
+        fail(f"could not read the head commit of PR #{args.pr} ({err}). "
+             "Nothing further sent.")
+    if head == reviewed:
+        return
+    print(f"post_review: head moved: {reviewed[:7]} → {(head or '?')[:7]}",
+          file=sys.stderr)
+    for item in getattr(args, "published", []):
+        print(f"post_review: already published before the move: {item}",
+              file=sys.stderr)
+    sys.exit(HEAD_MOVED_EXIT)
+
+
+def reviewed_head(args):
+    """The commit this round is about: --reviewed-sha, else the current head."""
+    if args.reviewed_sha:
+        guard_head(args)
+        return args.reviewed_sha
+    return head_sha(args.repo, args.pr)
+
+
 def viewer_login():
     """The login this run publishes as, or "" when it cannot be read."""
     try:
@@ -527,11 +591,13 @@ def send_replies(args, pending):
     """Post each reply on its thread. Returns how many failed."""
     failed = 0
     for reply in pending:
+        guard_head(args)
         endpoint = (f"repos/{args.repo}/pulls/{args.pr}/comments/"
                     f"{reply['in_reply_to']}/replies")
         try:
             gh(["api", endpoint, "--input", "-"],
                stdin=json.dumps({"body": reply["body"]}))
+            args.published.append(f"reply to comment {reply['in_reply_to']}")
         except RuntimeError as err:
             failed += 1
             print(f"post_review: reply to comment {reply['in_reply_to']} "
@@ -707,12 +773,14 @@ def resolve_thread(repo, pr, thread_id):
         "-F", f"id={thread_id}"])
 
 
-def resolve_threads(repo, pr, ids):
+def resolve_threads(args, ids):
     """Resolve each thread. Returns how many failed."""
     failed = 0
     for thread_id in ids:
+        guard_head(args)
         try:
-            resolve_thread(repo, pr, thread_id)
+            resolve_thread(args.repo, args.pr, thread_id)
+            args.published.append(f"resolved thread {thread_id}")
         except RuntimeError as err:
             failed += 1
             print(f"post_review: thread {thread_id} could not be resolved.\n{err}",
@@ -721,6 +789,7 @@ def resolve_threads(repo, pr, ids):
 
 
 def send_review(args, payload, label):
+    guard_head(args)
     try:
         response = gh(
             ["api", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--input", "-"],
@@ -732,10 +801,103 @@ def send_review(args, payload, label):
         print("post_review: payload kept for inspection:", file=sys.stderr)
         print(json.dumps(payload, indent=2, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)
-    return json.loads(response or "{}").get("html_url", "")
+    url = json.loads(response or "{}").get("html_url", "")
+    args.published.append(f"the {label}" + (f" ({url})" if url else ""))
+    return url
+
+
+# --- retracting our approval ----------------------------------------------
+
+
+def standing_approvals(reviews):
+    """Our reviews that still approve: GitHub marks a dismissed one DISMISSED."""
+    return [r for r in reviews if r.get("state") == "APPROVED" and r.get("id")]
+
+
+def blocking_in_round(findings, posted):
+    """True when this round publishes a 🔴 or 🟠 that is not already on the PR."""
+    return any((f.get("body") or "").lstrip().startswith(BLOCKING_MARKERS)
+               and (f.get("path"), opening((f.get("body") or "").strip())) not in posted
+               for f in findings if f.get("path"))
+
+
+def retraction_reason(args, findings, posted, everyone):
+    """Why this round retracts our approval, in words, or "" when it does not."""
+    if blocking_in_round(findings, posted):
+        return "encontró un problema crítico o importante"
+    try:
+        blockers = approval_blockers(args.repo, args.pr, everyone)
+    except RuntimeError as err:
+        print(f"post_review: could not read the PR's threads ({err}); "
+              "approval left as is.", file=sys.stderr)
+        return ""
+    if blockers["openThreads"] or blockers["changesRequested"]:
+        return "tiene pendientes que impiden aprobar"
+    return ""
+
+
+def dismiss_approvals(args, approvals, message):
+    """Dismiss each approval. Returns the ids GitHub would not dismiss."""
+    standing = []
+    for review in approvals:
+        guard_head(args)
+        try:
+            gh(["api", "-X", "PUT", f"repos/{args.repo}/pulls/{args.pr}/reviews/"
+                f"{review['id']}/dismissals", "--input", "-"],
+               stdin=json.dumps({"message": message, "event": "DISMISS"}))
+            args.published.append(f"dismissed approval {review['id']}")
+        except RuntimeError as err:
+            standing.append(review["id"])
+            print(f"post_review: approval still standing: review {review['id']} "
+                  f"could not be dismissed.\n{err}", file=sys.stderr)
+    return standing
 
 
 # --- what withholds an approval -------------------------------------------
+
+
+def check_runs(repo, sha):
+    """Every check run on `sha`, latest attempt per name (GitHub's default)."""
+    runs = []
+    for page in range(1, MAX_PAGES + 1):
+        data = json.loads(gh(["api", f"repos/{repo}/commits/{sha}/check-runs"
+                                     f"?per_page={PER_PAGE}&page={page}"]) or "{}")
+        batch = data.get("check_runs") or []
+        runs.extend(batch)
+        if len(batch) < PER_PAGE:
+            return runs
+    raise RuntimeError(f"check runs of {sha}: more than {MAX_PAGES} pages")
+
+
+def ci_state(repo, sha):
+    """(state, names) for the CI of `sha`: success, failure, or pending.
+
+    `names` are the checks behind a failure or a wait. No checks at all is
+    success: there is nothing to wait for. A CI that cannot be read is pending,
+    so it withholds the approval instead of letting it through.
+    """
+    try:
+        runs = check_runs(repo, sha)
+        statuses = (json.loads(gh(["api", f"repos/{repo}/commits/{sha}/status"])
+                               or "{}").get("statuses") or [])
+    except (RuntimeError, ValueError) as err:
+        print(f"post_review: could not read CI ({err}).", file=sys.stderr)
+        return "pending", ["no se pudo leer el CI"]
+    red = [r.get("name") for r in runs
+           if r.get("status") == "completed" and r.get("conclusion") in CI_RED]
+    red += [s.get("context") for s in statuses if s.get("state") in ("failure", "error")]
+    if red:
+        return "failure", sorted({n or "?" for n in red})
+    waiting = [r.get("name") for r in runs
+               if r.get("status") != "completed" or r.get("conclusion") not in CI_OK]
+    waiting += [s.get("context") for s in statuses if s.get("state") == "pending"]
+    if waiting:
+        return "pending", sorted({n or "?" for n in waiting})
+    return "success", []
+
+
+def ci_line(names):
+    return f"Listo para aprobar cuando el CI pase ({', '.join(names)})."
 
 
 def is_bot_login(login, kind=None):
@@ -831,7 +993,7 @@ def run_approve(args):
 
     login = authenticated_login()
 
-    sha = head_sha(args.repo, args.pr)
+    sha = reviewed_head(args)
     everyone = all_reviews(args.repo, args.pr)
     reviews = our_reviews(args.repo, args.pr, login, everyone)
 
@@ -859,44 +1021,71 @@ def run_approve(args):
             findings, commentable_lines(patch), posted_signatures(known))
 
     number = next_round(reviews)
-    payload = {"event": APPROVE_EVENT}
-    body = round_body(number, new_lines, summary, notes=notes, approving=True,
-                      sha=sha, auto=args.auto)
-    if body:
-        payload["body"] = body
-    if inline:
-        payload["comments"] = inline
-    if sha:
+    ci, ci_names = ci_state(args.repo, sha)
+    if ci == "success":
+        payload = {"event": APPROVE_EVENT}
+        body = round_body(number, new_lines, summary, notes=notes, approving=True,
+                          sha=sha, auto=args.auto)
+        if body:
+            payload["body"] = body
+        if inline:
+            payload["comments"] = inline
+    elif new_lines or not round_at_head(reviews, sha):
+        # Not approved yet, not refused either: the round goes out as a
+        # comment, and says what the approval is waiting for.
+        payload = {"event": REVIEW_EVENT,
+                   "body": round_body(number, new_lines, summary, notes=notes,
+                                      sha=sha) + "\n\n" + ci_line(ci_names),
+                   "comments": inline}
+    else:
+        payload = None
+    if payload is not None and sha:
         payload["commit_id"] = sha
 
     threads = resolvable_threads(args.repo, args.pr, resolve, login)
-    counters = (f"round={number} notes={len(notes)} inline={len(inline)} "
-                f"degraded={len(new_lines) - len(inline)} "
-                f"replies={len(pending_replies)} resolve={len(threads)}")
+    counters = (f"round={number if payload else '-'} notes={len(notes)} "
+                f"inline={len(inline)} degraded={len(new_lines) - len(inline)} "
+                f"replies={len(pending_replies)} resolve={len(threads)} ci={ci}")
+    withheld = ""
+    if ci != "success":
+        withheld = f"post_review: approval withheld: CI {ci} ({', '.join(ci_names)})"
+        print(withheld)
 
     if args.dry_run:
-        print("post_review: dry run. The approval was NOT sent. Payload:")
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        if payload is None:
+            print(f"post_review: dry run. A round already went out at {sha[:7]}; "
+                  "no review would be created.")
+        else:
+            what = "approval" if payload["event"] == APPROVE_EVENT else "round"
+            print(f"post_review: dry run. The {what} was NOT sent. Payload:")
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         if pending_replies:
             print("post_review: replies that would be sent first:")
             print(json.dumps(pending_replies, indent=2, ensure_ascii=False))
         if threads:
             print("post_review: threads that would be resolved:")
             print(json.dumps(threads, indent=2))
-        print(f"post_review: {counters} approve=not-sent")
+        print(f"post_review: {counters} "
+              f"approve={'blocked-ci' if withheld else 'not-sent'}")
         return
 
     # The answer reaches the author before the approval does, so the approval
     # never reads as closing a question nobody answered.
     failed = send_replies(args, pending_replies)
-    url = send_review(args, payload, "approval")
-    failed += resolve_threads(args.repo, args.pr, threads)
-    print(f"post_review: published as {APPROVE_EVENT} — {counters}")
+    url = ""
+    if payload is not None:
+        url = send_review(args, payload, "approval" if not withheld else "review")
+    failed += resolve_threads(args, threads)
+    if payload is None:
+        print(f"post_review: a round already went out at {sha[:7]} and CI is "
+              f"still {ci}. No review created — {counters}")
+    else:
+        print(f"post_review: published as {payload['event']} — {counters}")
     if url:
         print(f"post_review: {url}")
     if failed:
         print(f"post_review: {failed} reply(ies) or thread(s) failed. The "
-              "approval itself was published.", file=sys.stderr)
+              "review itself was published.", file=sys.stderr)
         sys.exit(1)
 
 
@@ -965,9 +1154,21 @@ def main():
     parser.add_argument("--approve", action="store_true",
                         help="approve a diff the caller found approvable")
     parser.add_argument("--auto", action="store_true",
-                        help="unattended run: an approval always carries its round line")
+                        help="unattended run: an approval always carries its round "
+                             "line; requires --reviewed-sha")
+    parser.add_argument("--reviewed-sha",
+                        help="full sha of the head commit the review read; no "
+                             "write goes out once the head moves off it")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    args.published = []
+
+    if args.auto and not args.reviewed_sha:
+        fail("--auto requires --reviewed-sha: an unattended run publishes only "
+             "on the commit it reviewed.")
+    if args.reviewed_sha and not FULL_SHA.match(args.reviewed_sha):
+        fail("--reviewed-sha takes the full 40-character sha, as `pr` prints "
+             "it in headSha.")
 
     if args.approve:
         if args.findings and args.notes:
@@ -1006,8 +1207,9 @@ def main():
     pending_replies, skipped_replies = unsent_replies(replies, replied)
     skipped += skipped_replies
 
-    sha = head_sha(args.repo, args.pr)
-    reviews = our_reviews(args.repo, args.pr, login)
+    sha = reviewed_head(args)
+    everyone = all_reviews(args.repo, args.pr)
+    reviews = our_reviews(args.repo, args.pr, login, everyone)
     number = next_round(reviews)
     threads = resolvable_threads(args.repo, args.pr, resolve, login)
 
@@ -1026,10 +1228,17 @@ def main():
               f"new remains (already-posted={skipped}). No review created.")
         return
 
+    # Only a round that goes out can retract; the PR's threads are read only
+    # when there is an approval of ours to retract.
+    approvals = standing_approvals(reviews) if payload is not None else []
+    why = retraction_reason(args, findings, posted, everyone) if approvals else ""
+    if not why:
+        approvals = []
+
     counters = (f"round={number if payload else '-'} inline={len(inline)} "
                 f"degraded={len(new_lines) - len(inline)} "
                 f"replies={len(pending_replies)} resolve={len(threads)} "
-                f"already-posted={skipped}")
+                f"dismiss={len(approvals)} already-posted={skipped}")
 
     if args.dry_run:
         if payload is not None:
@@ -1043,16 +1252,28 @@ def main():
         if threads:
             print("post_review: threads that would be resolved:")
             print(json.dumps(threads, indent=2))
+        if approvals:
+            print(f"post_review: our approvals that would be dismissed ({why}):")
+            print(json.dumps([r["id"] for r in approvals]))
         print(f"post_review: {counters}")
         return
 
     url = send_review(args, payload, "review") if payload is not None else ""
 
-    failed = send_replies(args, pending_replies) + resolve_threads(args.repo, args.pr, threads)
+    failed = send_replies(args, pending_replies) + resolve_threads(args, threads)
+
+    standing = []
+    if approvals:
+        message = f"Retiro mi aprobación: la Ronda {number} {why}."
+        standing = dismiss_approvals(args, approvals,
+                                     f"{message} {url}" if url else message)
 
     print(f"post_review: published as {REVIEW_EVENT} — {counters}")
     if url:
         print(f"post_review: {url}")
+    if standing:
+        print(f"post_review: approval still standing: {len(standing)} of our "
+              "approvals could not be dismissed.")
     if failed:
         print(f"post_review: {failed} reply(ies) or thread(s) failed. The "
               "review itself was published.", file=sys.stderr)

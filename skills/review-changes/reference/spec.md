@@ -23,7 +23,9 @@ review against each, and name which one each finding comes from.
 
 Read, when they exist: `proposal.md`, `tasks.md`, `design.md`, and every
 `specs/**/spec.md` delta. On a PR, read them at the head commit: the diff may be
-the one updating them.
+the one updating them. Under `--auto`, read them from the base instead, as
+`project-rules.md` says: a change that exists only in the diff does not govern
+it, and is recorded `skipped:openspec-change-not-on-base`.
 
 ## Forward: promised, not delivered
 
