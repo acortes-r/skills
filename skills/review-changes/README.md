@@ -71,7 +71,7 @@ what an interactive run would offer to approve.
 - A refused approval (a pending thread, say) goes out as a `COMMENT` round
   instead, with the refusal as the reason. No other combination is tried.
 - It approves only on green CI. A red or pending check turns the approval into
-  a `COMMENT` round that ends `Listo para aprobar cuando el CI pase (<checks>)`.
+  a `COMMENT` round whose `Para aprobar falta` list names the checks.
 - Its approval does not outlive a problem. A round with a 🔴 or 🟠, or one
   sent while open threads or a change request would refuse an approval,
   dismisses its earlier approval. If GitHub refuses the dismissal, the result
@@ -198,7 +198,7 @@ Every review this skill publishes is a round, numbered from the reviews this
 account already left on the PR. Nothing is stored locally.
 
 ```markdown
-Ronda 2 (a1b2c3d). 1 comentario nuevo, ninguno bloquea el merge.
+Ronda 2 (a1b2c3d). 1 comentario nuevo, 1 importante.
 
 Nuevos:
 - `app/models/booking.rb:42` — importante: el monto negativo pasa la validación
@@ -266,7 +266,7 @@ approval, as one review:
 
 ```
 event: APPROVE
-body:  Ronda 1 (a1b2c3d). 1 comentario nuevo, ninguno bloquea el merge. + Nuevos list
+body:  Ronda 1 (a1b2c3d). 1 comentario nuevo, ninguno bloquea el merge. + Nuevos list + ✅ line
 comments: the suggestions, anchored on their lines
 ```
 
@@ -333,7 +333,7 @@ so it reports the real outcome rather than a guess:
 post_review: dry run. Payload that would be sent:
 {
   "event": "COMMENT",
-  "body": "Ronda 2 (a1b2c3d). 3 comentarios nuevos, ninguno bloquea el merge.\n\nNuevos:\n- …",
+  "body": "Ronda 2 (a1b2c3d). 3 comentarios nuevos, 1 importante.\n\nNuevos:\n- …\n\n**Para aprobar falta:**\n- …",
   "comments": [
     { "path": "app/models/user.rb", "line": 11, "side": "RIGHT", "body": "🟠 ..." }
   ]

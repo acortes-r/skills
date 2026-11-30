@@ -17,9 +17,14 @@ Invariants enforced here rather than left to the caller:
     instead.
   * --approve reads the CI of the reviewed commit (check runs and commit
     statuses). While any check failed or has not finished, it does not approve:
-    the round goes out as COMMENT, ending `Listo para aprobar cuando el CI pase
-    (<checks>)`, and the output says `approval withheld: CI <state>`. A CI that
+    the round goes out as COMMENT, its `Para aprobar falta` list holding the
+    one CI item, and the output says `approval withheld: CI <state>`. A CI that
     cannot be read withholds it too.
+  * Every round that does not approve ends with `**Para aprobar falta:**`,
+    one line per unmet criterion, read from the same `blockers` and CI state
+    that decide an approval; a round held back only by 🔵 has none. An
+    approval with a body ends `✅ CI en verde · sin hilos abiertos · sin
+    cambios pedidos`.
   * The same head commit is never approved twice, and never gets two round
     summaries.
   * Every review body opens with its round and the head commit it reviewed,
@@ -125,6 +130,12 @@ SEVERITY_WORDS = {
 }
 
 ROUND_PREFIX = "Ronda "
+
+# How a round ends: what it lacks to be approved, or that nothing does.
+GAPS_HEADING = "**Para aprobar falta:**"
+APPROVED_LINE = "✅ CI en verde · sin hilos abiertos · sin cambios pedidos"
+THREADS_UNKNOWN = "Estado de los hilos sin verificar"
+MAX_LISTED = 5
 
 # Check-run conclusions. Red is a failure; anything neither red nor OK
 # (`stale`, a run still queued) has not finished.
@@ -485,7 +496,7 @@ def anchor(path, line):
 
 
 def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
-               auto=False):
+               auto=False, gaps=None):
     """The round's review body, or "" when an approval has nothing to say.
 
     The heading names the head commit reviewed, short and bare so GitHub links
@@ -496,6 +507,9 @@ def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
     the code was reviewed. Under --auto it never does: `Ronda N (sha). Sin
     comentarios nuevos.` at least, so an unattended approval shows it was a
     round of this skill.
+
+    `gaps` are the `approval_gaps` lines of a round that does not approve;
+    an approval ends with APPROVED_LINE instead.
     """
     resolved, pending = summary["resueltos"], summary["pendientes"]
     bare = approving and not new_lines and not resolved and not notes
@@ -514,7 +528,12 @@ def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
         status = f"Solo documentación. {len(notes)} {plural}, ninguna bloquea."
     elif new_lines:
         plural = "comentarios nuevos" if len(new_lines) != 1 else "comentario nuevo"
-        status = f"{len(new_lines)} {plural}, ninguno bloquea el merge."
+        heavy = blocking_count(new_lines)
+        if heavy:
+            status = (f"{len(new_lines)} {plural}, {heavy} "
+                      f"{'importantes' if heavy != 1 else 'importante'}.")
+        else:
+            status = f"{len(new_lines)} {plural}, ninguno bloquea el merge."
     elif resolved or pending or bare:
         status = "Sin comentarios nuevos."
     else:
@@ -528,7 +547,63 @@ def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
                          ("Pendientes", pending)):
         if items:
             parts.append(f"{title}:\n" + "\n".join(f"- {item}" for item in items))
+    if approving:
+        parts.append(APPROVED_LINE)
+    elif gaps:
+        parts.append(f"{GAPS_HEADING}\n" + "\n".join(f"- {gap}" for gap in gaps))
     return "\n\n".join(parts)
+
+
+def blocking_count(new_lines):
+    """How many Nuevos lines are 🔴 or 🟠: `gist` leads them with the word."""
+    heavy = tuple(f"{SEVERITY_WORDS[m]}:" for m in BLOCKING_MARKERS)
+    return sum(1 for line in new_lines
+               if line.partition(" — ")[2].startswith(heavy))
+
+
+def capped(items, total=None):
+    """The first MAX_LISTED items, in order, then ` +N más` for the rest."""
+    total = len(items) if total is None else total
+    shown = ", ".join(items[:MAX_LISTED])
+    rest = total - min(len(items), MAX_LISTED)
+    return f"{shown} +{rest} más" if rest > 0 else shown
+
+
+def approval_gaps(new_lines, ci, ci_names, blockers):
+    """What this round still lacks to be approved, one line per criterion.
+
+    Read from the same CI state and `blockers` that decide an approval, in a
+    fixed order. `blockers` None means the PR's threads could not be read.
+    A 🔵 is never a gap.
+    """
+    gaps = []
+    heavy = blocking_count(new_lines)
+    if heavy:
+        word = ("comentarios críticos/importantes" if heavy != 1
+                else "comentario crítico/importante")
+        gaps.append(f"Resolver {heavy} {word} de esta ronda")
+    if ci != "success":
+        if ci_names == [CI_UNREADABLE]:
+            gaps.append(f"{CI_WAIT}: {CI_UNREADABLE}")
+        else:
+            verb = "falla" if ci == "failure" else "sigue corriendo"
+            gaps.append(f"{CI_WAIT}: {verb} "
+                        + capped([f"`{name}`" for name in ci_names]))
+    if blockers is None:
+        gaps.append(THREADS_UNKNOWN)
+        return gaps
+    if blockers["openThreads"]:
+        word = "hilos abiertos" if blockers["openThreads"] != 1 else "hilo abierto"
+        gaps.append(f"{blockers['openThreads']} {word}: " + capped(
+            [f"`{t['author']}` ({t['link']})" for t in blockers["open"]],
+            blockers["openThreads"]))
+    if blockers["changesRequested"]:
+        gaps.append("Cambios pedidos por "
+                    + ", ".join(f"@{who}" for who in blockers["changesRequested"])
+                    + " sin atender")
+    if blockers["resolution"] == "unknown":
+        gaps.append(THREADS_UNKNOWN)
+    return gaps
 
 
 def reject_blocking_findings(findings):
@@ -821,15 +896,15 @@ def blocking_in_round(findings, posted):
                for f in findings if f.get("path"))
 
 
-def retraction_reason(args, findings, posted, everyone):
-    """Why this round retracts our approval, in words, or "" when it does not."""
+def retraction_reason(findings, posted, blockers):
+    """Why this round retracts our approval, in words, or "" when it does not.
+
+    `blockers` None means the PR's threads could not be read: the approval is
+    left as is.
+    """
     if blocking_in_round(findings, posted):
         return "encontró un problema crítico o importante"
-    try:
-        blockers = approval_blockers(args.repo, args.pr, everyone)
-    except RuntimeError as err:
-        print(f"post_review: could not read the PR's threads ({err}); "
-              "approval left as is.", file=sys.stderr)
+    if blockers is None:
         return ""
     if blockers["openThreads"] or blockers["changesRequested"]:
         return "tiene pendientes que impiden aprobar"
@@ -882,7 +957,7 @@ def ci_state(repo, sha):
                                or "{}").get("statuses") or [])
     except (RuntimeError, ValueError) as err:
         print(f"post_review: could not read CI ({err}).", file=sys.stderr)
-        return "pending", ["no se pudo leer el CI"]
+        return "pending", [CI_UNREADABLE]
     red = [r.get("name") for r in runs
            if r.get("status") == "completed" and r.get("conclusion") in CI_RED]
     red += [s.get("context") for s in statuses if s.get("state") in ("failure", "error")]
@@ -896,12 +971,23 @@ def ci_state(repo, sha):
     return "success", []
 
 
-# How a round that waits for CI ends. review-radar looks for it to retry.
-CI_WAIT = "Listo para aprobar cuando el CI pase"
+# The CI item of `Para aprobar falta`. review-radar retries a round whose
+# only item it is (`waits_only_for_ci`).
+CI_WAIT = "CI en verde"
+CI_UNREADABLE = "no se pudo leer el CI"
 
 
-def ci_line(names):
-    return f"{CI_WAIT} ({', '.join(names)})."
+def waits_only_for_ci(body):
+    """True when a round's `Para aprobar falta` list holds the CI item alone."""
+    _, found, tail = (body or "").partition(GAPS_HEADING)
+    if not found:
+        return False
+    items = []
+    for line in tail.strip().splitlines():
+        if not line.startswith("- "):
+            break
+        items.append(line[2:])
+    return len(items) == 1 and items[0].startswith(f"{CI_WAIT}:")
 
 
 def is_bot_login(login, kind=None):
@@ -917,7 +1003,7 @@ def approval_blockers(repo, pr, reviews):
     """What withholds an approval, read from the PR itself.
 
     {"resolution": "known"|"unknown", "openThreads": n, "changesRequested":
-    [logins], "pendientes": [lines]}. Open means not resolved and not outdated,
+    [logins], "open": [{author, link}], "pendientes": [lines]}. Open means not resolved and not outdated,
     whoever opened it, person or bot. A person's latest APPROVED,
     CHANGES_REQUESTED, or DISMISSED decides their verdict; a bot's never does.
     `pendientes` groups open threads by the author who opened them, with links,
@@ -925,7 +1011,7 @@ def approval_blockers(repo, pr, reviews):
     """
     source, threads = read_threads(repo, pr)
     out = {"resolution": "unknown" if source == "rest" else "known",
-           "openThreads": 0, "changesRequested": [], "pendientes": []}
+           "openThreads": 0, "open": [], "changesRequested": [], "pendientes": []}
     if out["resolution"] == "unknown":
         out["pendientes"].append("No se pudo leer si los hilos de review están "
                                  "resueltos; la aprobación queda para una persona.")
@@ -937,10 +1023,12 @@ def approval_blockers(repo, pr, reviews):
             root = (item.get("comments") or [{}])[0]
             where = anchor(item.get("path"), item.get("line"))
             link = f"{where} ({root['url']})" if root.get("url") else where
-            by_author.setdefault(root.get("author") or "?", []).append(link)
+            by_author.setdefault(root.get("author") or "?", []).append(
+                (link, root.get("url") or where))
             out["openThreads"] += 1
-        for author, links in sorted(by_author.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            out["pendientes"].append(author_line(author, links))
+        for author, items in sorted(by_author.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            out["pendientes"].append(author_line(author, [l for l, _ in items]))
+            out["open"] += [{"author": author, "link": url} for _, url in items]
     verdicts = {}
     for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
         user = review.get("user") or {}
@@ -1007,7 +1095,8 @@ def run_approve(args):
         return
 
     try:
-        refuse_blocked_approval(approval_blockers(args.repo, args.pr, everyone))
+        blockers = approval_blockers(args.repo, args.pr, everyone)
+        refuse_blocked_approval(blockers)
     except RuntimeError as err:
         fail(f"--approve refuses: could not read the PR's threads ({err}).")
 
@@ -1039,7 +1128,8 @@ def run_approve(args):
         # comment, and says what the approval is waiting for.
         payload = {"event": REVIEW_EVENT,
                    "body": round_body(number, new_lines, summary, notes=notes,
-                                      sha=sha) + "\n\n" + ci_line(ci_names),
+                                      sha=sha, gaps=approval_gaps(
+                                          new_lines, ci, ci_names, blockers)),
                    "comments": inline}
     else:
         payload = None
@@ -1220,9 +1310,19 @@ def main():
     # A round with nothing new at a commit that already has one would only
     # notify the author twice about the same code.
     payload = None
+    blockers = None
     if new_lines or not round_at_head(reviews, sha):
+        # The same reads that decide an approval say what this one lacks.
+        try:
+            blockers = approval_blockers(args.repo, args.pr, everyone)
+        except RuntimeError as err:
+            print(f"post_review: could not read the PR's threads ({err}).",
+                  file=sys.stderr)
+        ci, ci_names = ci_state(args.repo, sha) if sha else ("pending", [CI_UNREADABLE])
         payload = {"event": REVIEW_EVENT,
-                   "body": round_body(number, new_lines, summary, sha=sha),
+                   "body": round_body(number, new_lines, summary, sha=sha,
+                                      gaps=approval_gaps(new_lines, ci, ci_names,
+                                                         blockers)),
                    "comments": inline}
         if sha:
             payload["commit_id"] = sha
@@ -1232,10 +1332,9 @@ def main():
               f"new remains (already-posted={skipped}). No review created.")
         return
 
-    # Only a round that goes out can retract; the PR's threads are read only
-    # when there is an approval of ours to retract.
+    # Only a round that goes out can retract.
     approvals = standing_approvals(reviews) if payload is not None else []
-    why = retraction_reason(args, findings, posted, everyone) if approvals else ""
+    why = retraction_reason(findings, posted, blockers) if approvals else ""
     if not why:
         approvals = []
 
