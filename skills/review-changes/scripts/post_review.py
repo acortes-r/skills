@@ -16,15 +16,24 @@ Invariants enforced here rather than left to the caller:
     prints the `pendientes` lines for the summary-only round that goes out
     instead.
   * --approve reads the CI of the reviewed commit (check runs and commit
-    statuses). While any check failed or has not finished, it does not approve:
+    statuses), each check by its latest run that was neither cancelled nor
+    skipped (a check whose runs were all cancelled is pending). Only the
+    checks the base branch requires gate it: the union of its rulesets'
+    `required_status_checks` and its classic protection's contexts. A
+    required check missing on the commit is pending; no required checks means
+    the CI never gates. When neither source can be read, every check gates
+    it, and the output says so. A non-required check that failed only adds
+    `ℹ️ CI: falla … (no requeridos)` to the round.
+    While a gating check failed or has not finished, it does not approve:
     the round goes out as COMMENT, its `Para aprobar falta` list holding the
     one CI item, and the output says `approval withheld: CI <state>`. A CI that
     cannot be read withholds it too.
   * Every round that does not approve ends with `**Para aprobar falta:**`,
     one line per unmet criterion, read from the same `blockers` and CI state
     that decide an approval; a round held back only by 🔵 has none. An
-    approval with a body ends `✅ CI en verde · sin hilos abiertos · sin
-    cambios pedidos`.
+    approval with a body ends `✅ CI requerido en verde · sin hilos abiertos ·
+    sin cambios pedidos` (`✅ sin hilos abiertos · sin cambios pedidos` when
+    the base requires no check; `✅ CI en verde · …` when that is unknown).
   * The same head commit is never approved twice, and never gets two round
     summaries.
   * Every review body opens with its round and the head commit it reviewed,
@@ -109,6 +118,7 @@ import json
 import re
 import subprocess
 import sys
+import urllib.parse
 
 # Blocking a merge is never this script's decision, so REQUEST_CHANGES has no
 # code path. APPROVE has one, reachable only through --approve.
@@ -133,14 +143,17 @@ ROUND_PREFIX = "Ronda "
 
 # How a round ends: what it lacks to be approved, or that nothing does.
 GAPS_HEADING = "**Para aprobar falta:**"
-APPROVED_LINE = "✅ CI en verde · sin hilos abiertos · sin cambios pedidos"
+APPROVED_TAIL = "sin hilos abiertos · sin cambios pedidos"
 THREADS_UNKNOWN = "Estado de los hilos sin verificar"
 MAX_LISTED = 5
 
 # Check-run conclusions. Red is a failure; anything neither red nor OK
 # (`stale`, a run still queued) has not finished.
-CI_RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
+CI_RED = {"failure", "timed_out", "action_required", "startup_failure"}
 CI_OK = {"success", "neutral", "skipped"}
+# A run with one of these is not the check's verdict: an earlier or later run
+# of the same check is.
+CI_IGNORED = {"cancelled", "skipped"}
 
 # The head moved away from the commit that was reviewed. Distinct from 1 so an
 # unattended caller can tell "review again" from "something broke".
@@ -363,14 +376,6 @@ def load_summary(path):
             "parcial": str(data.get("parcial") or "").strip()}
 
 
-def head_sha(repo, pr):
-    try:
-        data = pull_request(repo, pr)
-    except RuntimeError as err:
-        fail(f"could not read the head commit of PR #{pr} in {repo}: {err}")
-    return (data.get("head") or {}).get("sha", "")
-
-
 def guard_head(args):
     """Stop before a write when the PR's head is no longer --reviewed-sha.
 
@@ -383,7 +388,9 @@ def guard_head(args):
     if not reviewed:
         return
     try:
-        head = (pull_request(args.repo, args.pr).get("head") or {}).get("sha", "")
+        data = pull_request(args.repo, args.pr)
+        head = (data.get("head") or {}).get("sha", "")
+        args.base_ref = (data.get("base") or {}).get("ref", "")
     except RuntimeError as err:
         fail(f"could not read the head commit of PR #{args.pr} ({err}). "
              "Nothing further sent.")
@@ -402,7 +409,12 @@ def reviewed_head(args):
     if args.reviewed_sha:
         guard_head(args)
         return args.reviewed_sha
-    return head_sha(args.repo, args.pr)
+    try:
+        data = pull_request(args.repo, args.pr)
+    except RuntimeError as err:
+        fail(f"could not read the head commit of PR #{args.pr} in {args.repo}: {err}")
+    args.base_ref = (data.get("base") or {}).get("ref", "")
+    return (data.get("head") or {}).get("sha", "")
 
 
 def viewer_login():
@@ -496,7 +508,7 @@ def anchor(path, line):
 
 
 def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
-               auto=False, gaps=None):
+               auto=False, gaps=None, ci=None):
     """The round's review body, or "" when an approval has nothing to say.
 
     The heading names the head commit reviewed, short and bare so GitHub links
@@ -509,10 +521,12 @@ def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
     round of this skill.
 
     `gaps` are the `approval_gaps` lines of a round that does not approve;
-    an approval ends with APPROVED_LINE instead.
+    an approval ends with `approved_line(ci)` instead. `ci` is `ci_state`'s
+    result; its non-required failures add an `ℹ️ CI` line, approval or not.
     """
     resolved, pending = summary["resueltos"], summary["pendientes"]
-    bare = approving and not new_lines and not resolved and not notes
+    info = (ci or {}).get("info") or []
+    bare = approving and not new_lines and not resolved and not notes and not info
     if bare and not auto:
         return ""
 
@@ -547,11 +561,24 @@ def round_body(number, new_lines, summary, notes=None, approving=False, sha="",
                          ("Pendientes", pending)):
         if items:
             parts.append(f"{title}:\n" + "\n".join(f"- {item}" for item in items))
+    if info:
+        parts.append("ℹ️ CI: falla " + capped([f"`{name}`" for name in info])
+                     + " (no requeridos)")
     if approving:
-        parts.append(APPROVED_LINE)
+        parts.append(approved_line(ci))
     elif gaps:
         parts.append(f"{GAPS_HEADING}\n" + "\n".join(f"- {gap}" for gap in gaps))
     return "\n\n".join(parts)
+
+
+def approved_line(ci):
+    """The line an approval ends with, naming only the CI that gated it."""
+    required = (ci or {}).get("required")
+    if required is None:
+        return f"✅ CI en verde · {APPROVED_TAIL}"
+    if required:
+        return f"✅ CI requerido en verde · {APPROVED_TAIL}"
+    return f"✅ {APPROVED_TAIL}"
 
 
 def blocking_count(new_lines):
@@ -569,7 +596,7 @@ def capped(items, total=None):
     return f"{shown} +{rest} más" if rest > 0 else shown
 
 
-def approval_gaps(new_lines, ci, ci_names, blockers):
+def approval_gaps(new_lines, ci, blockers):
     """What this round still lacks to be approved, one line per criterion.
 
     Read from the same CI state and `blockers` that decide an approval, in a
@@ -582,13 +609,13 @@ def approval_gaps(new_lines, ci, ci_names, blockers):
         word = ("comentarios críticos/importantes" if heavy != 1
                 else "comentario crítico/importante")
         gaps.append(f"Resolver {heavy} {word} de esta ronda")
-    if ci != "success":
-        if ci_names == [CI_UNREADABLE]:
+    if ci["state"] != "success":
+        if ci["names"] == [CI_UNREADABLE]:
             gaps.append(f"{CI_WAIT}: {CI_UNREADABLE}")
         else:
-            verb = "falla" if ci == "failure" else "sigue corriendo"
+            verb = "falla" if ci["state"] == "failure" else "sigue corriendo"
             gaps.append(f"{CI_WAIT}: {verb} "
-                        + capped([f"`{name}`" for name in ci_names]))
+                        + capped([f"`{name}`" for name in ci["names"]]))
     if blockers is None:
         gaps.append(THREADS_UNKNOWN)
         return gaps
@@ -932,11 +959,12 @@ def dismiss_approvals(args, approvals, message):
 
 
 def check_runs(repo, sha):
-    """Every check run on `sha`, latest attempt per name (GitHub's default)."""
+    """Every check run on `sha`, every attempt: `check_verdicts` picks one."""
     runs = []
     for page in range(1, MAX_PAGES + 1):
         data = json.loads(gh(["api", f"repos/{repo}/commits/{sha}/check-runs"
-                                     f"?per_page={PER_PAGE}&page={page}"]) or "{}")
+                                     f"?filter=all&per_page={PER_PAGE}&page={page}"])
+                          or "{}")
         batch = data.get("check_runs") or []
         runs.extend(batch)
         if len(batch) < PER_PAGE:
@@ -944,12 +972,91 @@ def check_runs(repo, sha):
     raise RuntimeError(f"check runs of {sha}: more than {MAX_PAGES} pages")
 
 
-def ci_state(repo, sha):
-    """(state, names) for the CI of `sha`: success, failure, or pending.
+def run_verdict(run):
+    if run.get("status") != "completed":
+        return "pending"
+    conclusion = run.get("conclusion")
+    if conclusion in CI_RED:
+        return "failure"
+    return "success" if conclusion in CI_OK else "pending"
 
-    `names` are the checks behind a failure or a wait. No checks at all is
-    success: there is nothing to wait for. A CI that cannot be read is pending,
-    so it withholds the approval instead of letting it through.
+
+def check_verdicts(runs, statuses):
+    """{check name: success|failure|pending}, one verdict per check.
+
+    A check run's verdict is its latest run that was neither cancelled nor
+    skipped, so a cancelled re-run never hides the run that finished. A
+    check whose runs were all cancelled is pending; one with only skipped
+    runs is success. A commit status is already the latest per context.
+    """
+    by_name = {}
+    for run in runs:
+        by_name.setdefault(run.get("name") or "?", []).append(run)
+    verdicts = {}
+    for name, attempts in by_name.items():
+        live = [r for r in attempts if r.get("conclusion") not in CI_IGNORED]
+        if live:
+            latest = max(live, key=lambda r: (r.get("started_at") or "",
+                                              r.get("completed_at") or "",
+                                              r.get("id") or 0))
+            verdicts[name] = run_verdict(latest)
+        elif all(r.get("conclusion") == "cancelled" for r in attempts):
+            verdicts[name] = "pending"
+        else:
+            verdicts[name] = "success"
+    rank = {"success": 0, "pending": 1, "failure": 2}
+    for status in statuses:
+        state = status.get("state")
+        verdict = ("failure" if state in ("failure", "error")
+                   else "pending" if state == "pending" else "success")
+        name = status.get("context") or "?"
+        if rank[verdict] >= rank.get(verdicts.get(name), -1):
+            verdicts[name] = verdict
+    return verdicts
+
+
+def required_checks(repo, base):
+    """The checks `base` requires, or None when neither source can be read.
+
+    The union of the branch's rulesets (`required_status_checks` rules) and
+    its classic protection's required contexts. An empty set means the base
+    requires none.
+    """
+    branch = urllib.parse.quote(base, safe="/")
+    found, read = set(), False
+    try:
+        rules = json.loads(gh(["api", f"repos/{repo}/rules/branches/{branch}"
+                                      f"?per_page={PER_PAGE}"]) or "[]")
+        read = True
+        for rule in rules:
+            if rule.get("type") == "required_status_checks":
+                found |= {c.get("context") for c in
+                          (rule.get("parameters") or {}).get("required_status_checks") or []
+                          if c.get("context")}
+    except (RuntimeError, ValueError, AttributeError) as err:
+        print(f"post_review: could not read the rulesets of {base} ({err}).",
+              file=sys.stderr)
+    try:
+        data = json.loads(gh(["api", f"repos/{repo}/branches/{branch}"]) or "{}")
+        read = True
+        protection = (data.get("protection") or {}).get("required_status_checks") or {}
+        found |= set(protection.get("contexts") or [])
+    except (RuntimeError, ValueError, AttributeError) as err:
+        print(f"post_review: could not read the protection of {base} ({err}).",
+              file=sys.stderr)
+    return found if read else None
+
+
+def ci_state(repo, sha, base):
+    """The CI of `sha` as it gates an approval on `base`.
+
+    {"state": success|failure|pending, "names": [gating checks behind a
+    failure or a wait], "info": [non-required checks that failed],
+    "required": [checks base requires] or None when that is unknown}.
+
+    Only required checks gate; a required check with no run yet is pending.
+    Unknown required checks: every check gates, as before, with a warning.
+    A CI that cannot be read is pending, so it withholds the approval.
     """
     try:
         runs = check_runs(repo, sha)
@@ -957,18 +1064,26 @@ def ci_state(repo, sha):
                                or "{}").get("statuses") or [])
     except (RuntimeError, ValueError) as err:
         print(f"post_review: could not read CI ({err}).", file=sys.stderr)
-        return "pending", [CI_UNREADABLE]
-    red = [r.get("name") for r in runs
-           if r.get("status") == "completed" and r.get("conclusion") in CI_RED]
-    red += [s.get("context") for s in statuses if s.get("state") in ("failure", "error")]
-    if red:
-        return "failure", sorted({n or "?" for n in red})
-    waiting = [r.get("name") for r in runs
-               if r.get("status") != "completed" or r.get("conclusion") not in CI_OK]
-    waiting += [s.get("context") for s in statuses if s.get("state") == "pending"]
-    if waiting:
-        return "pending", sorted({n or "?" for n in waiting})
-    return "success", []
+        return {"state": "pending", "names": [CI_UNREADABLE], "info": [],
+                "required": None}
+    verdicts = check_verdicts(runs, statuses)
+    required = required_checks(repo, base) if base else None
+    if required is None:
+        print(f"post_review: warning: could not read the checks {base or 'the base'} "
+              "requires; every check gates the approval.")
+        gating = verdicts
+    else:
+        gating = {name: verdicts.get(name, "pending") for name in required}
+    info = sorted(name for name, verdict in verdicts.items()
+                  if verdict == "failure" and name not in gating)
+    out = {"state": "success", "names": [], "info": info,
+           "required": sorted(required) if required is not None else None}
+    for state in ("failure", "pending"):
+        names = sorted(name for name, verdict in gating.items() if verdict == state)
+        if names:
+            out.update(state=state, names=names)
+            break
+    return out
 
 
 # The CI item of `Para aprobar falta`. review-radar retries a round whose
@@ -1114,11 +1229,11 @@ def run_approve(args):
             findings, commentable_lines(patch), posted_signatures(known))
 
     number = next_round(reviews)
-    ci, ci_names = ci_state(args.repo, sha)
-    if ci == "success":
+    ci = ci_state(args.repo, sha, getattr(args, "base_ref", ""))
+    if ci["state"] == "success":
         payload = {"event": APPROVE_EVENT}
         body = round_body(number, new_lines, summary, notes=notes, approving=True,
-                          sha=sha, auto=args.auto)
+                          sha=sha, auto=args.auto, ci=ci)
         if body:
             payload["body"] = body
         if inline:
@@ -1128,8 +1243,8 @@ def run_approve(args):
         # comment, and says what the approval is waiting for.
         payload = {"event": REVIEW_EVENT,
                    "body": round_body(number, new_lines, summary, notes=notes,
-                                      sha=sha, gaps=approval_gaps(
-                                          new_lines, ci, ci_names, blockers)),
+                                      sha=sha, ci=ci, gaps=approval_gaps(
+                                          new_lines, ci, blockers)),
                    "comments": inline}
     else:
         payload = None
@@ -1139,10 +1254,11 @@ def run_approve(args):
     threads = resolvable_threads(args.repo, args.pr, resolve, login)
     counters = (f"round={number if payload else '-'} notes={len(notes)} "
                 f"inline={len(inline)} degraded={len(new_lines) - len(inline)} "
-                f"replies={len(pending_replies)} resolve={len(threads)} ci={ci}")
+                f"replies={len(pending_replies)} resolve={len(threads)} ci={ci['state']}")
     withheld = ""
-    if ci != "success":
-        withheld = f"post_review: approval withheld: CI {ci} ({', '.join(ci_names)})"
+    if ci["state"] != "success":
+        withheld = (f"post_review: approval withheld: CI {ci['state']} "
+                    f"({', '.join(ci['names'])})")
         print(withheld)
 
     if args.dry_run:
@@ -1172,7 +1288,7 @@ def run_approve(args):
     failed += resolve_threads(args, threads)
     if payload is None:
         print(f"post_review: a round already went out at {sha[:7]} and CI is "
-              f"still {ci}. No review created — {counters}")
+              f"still {ci['state']}. No review created — {counters}")
     else:
         print(f"post_review: published as {payload['event']} — {counters}")
     if url:
@@ -1318,11 +1434,12 @@ def main():
         except RuntimeError as err:
             print(f"post_review: could not read the PR's threads ({err}).",
                   file=sys.stderr)
-        ci, ci_names = ci_state(args.repo, sha) if sha else ("pending", [CI_UNREADABLE])
+        ci = (ci_state(args.repo, sha, getattr(args, "base_ref", "")) if sha else
+              {"state": "pending", "names": [CI_UNREADABLE], "info": [],
+               "required": None})
         payload = {"event": REVIEW_EVENT,
-                   "body": round_body(number, new_lines, summary, sha=sha,
-                                      gaps=approval_gaps(new_lines, ci, ci_names,
-                                                         blockers)),
+                   "body": round_body(number, new_lines, summary, sha=sha, ci=ci,
+                                      gaps=approval_gaps(new_lines, ci, blockers)),
                    "comments": inline}
         if sha:
             payload["commit_id"] = sha

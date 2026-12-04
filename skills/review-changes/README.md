@@ -70,8 +70,11 @@ what an interactive run would offer to approve.
   publishes.
 - A refused approval (a pending thread, say) goes out as a `COMMENT` round
   instead, with the refusal as the reason. No other combination is tried.
-- It approves only on green CI. A red or pending check turns the approval into
-  a `COMMENT` round whose `Para aprobar falta` list names the checks.
+- It approves only when the checks the base branch requires are green
+  (rulesets and classic protection; every check when neither can be read).
+  A cancelled re-run never counts as red. A red or pending required check
+  turns the approval into a `COMMENT` round whose `Para aprobar falta` list
+  names the checks; a red non-required one only adds an `ℹ️ CI` line.
 - Its approval does not outlive a problem. A round with a 🔴 or 🟠, or one
   sent while open threads or a change request would refuse an approval,
   dismisses its earlier approval. If GitHub refuses the dismissal, the result
