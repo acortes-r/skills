@@ -981,14 +981,16 @@ def run_verdict(run):
     return "success" if conclusion in CI_OK else "pending"
 
 
-def check_verdicts(runs, statuses):
+def check_verdicts(runs, statuses, stamps=None):
     """{check name: success|failure|pending}, one verdict per check.
 
     A check run's verdict is its latest run that was neither cancelled nor
     skipped, so a cancelled re-run never hides the run that finished. A
     check whose runs were all cancelled is pending; one with only skipped
     runs is success. A commit status is already the latest per context.
+    `stamps`, when given, receives when each verdict's run or status settled.
     """
+    stamps = {} if stamps is None else stamps
     by_name = {}
     for run in runs:
         by_name.setdefault(run.get("name") or "?", []).append(run)
@@ -1000,6 +1002,7 @@ def check_verdicts(runs, statuses):
                                               r.get("completed_at") or "",
                                               r.get("id") or 0))
             verdicts[name] = run_verdict(latest)
+            stamps[name] = latest.get("completed_at") or ""
         elif all(r.get("conclusion") == "cancelled" for r in attempts):
             verdicts[name] = "pending"
         else:
@@ -1012,6 +1015,7 @@ def check_verdicts(runs, statuses):
         name = status.get("context") or "?"
         if rank[verdict] >= rank.get(verdicts.get(name), -1):
             verdicts[name] = verdict
+            stamps[name] = status.get("updated_at") or status.get("created_at") or ""
     return verdicts
 
 
@@ -1052,7 +1056,8 @@ def ci_state(repo, sha, base):
 
     {"state": success|failure|pending, "names": [gating checks behind a
     failure or a wait], "info": [non-required checks that failed],
-    "required": [checks base requires] or None when that is unknown}.
+    "required": [checks base requires] or None when that is unknown,
+    "failed_at": when the latest gating failure settled, or ""}.
 
     Only required checks gate; a required check with no run yet is pending.
     Unknown required checks: every check gates, as before, with a warning.
@@ -1065,8 +1070,9 @@ def ci_state(repo, sha, base):
     except (RuntimeError, ValueError) as err:
         print(f"post_review: could not read CI ({err}).", file=sys.stderr)
         return {"state": "pending", "names": [CI_UNREADABLE], "info": [],
-                "required": None}
-    verdicts = check_verdicts(runs, statuses)
+                "required": None, "failed_at": ""}
+    stamps = {}
+    verdicts = check_verdicts(runs, statuses, stamps)
     required = required_checks(repo, base) if base else None
     if required is None:
         print(f"post_review: warning: could not read the checks {base or 'the base'} "
@@ -1077,7 +1083,9 @@ def ci_state(repo, sha, base):
     info = sorted(name for name, verdict in verdicts.items()
                   if verdict == "failure" and name not in gating)
     out = {"state": "success", "names": [], "info": info,
-           "required": sorted(required) if required is not None else None}
+           "required": sorted(required) if required is not None else None,
+           "failed_at": max((stamps.get(n, "") for n, v in gating.items()
+                             if v == "failure"), default="")}
     for state in ("failure", "pending"):
         names = sorted(name for name, verdict in gating.items() if verdict == state)
         if names:
@@ -1436,7 +1444,7 @@ def main():
                   file=sys.stderr)
         ci = (ci_state(args.repo, sha, getattr(args, "base_ref", "")) if sha else
               {"state": "pending", "names": [CI_UNREADABLE], "info": [],
-               "required": None})
+               "required": None, "failed_at": ""})
         payload = {"event": REVIEW_EVENT,
                    "body": round_body(number, new_lines, summary, sha=sha, ci=ci,
                                       gaps=approval_gaps(new_lines, ci, blockers)),
