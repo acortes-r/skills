@@ -83,10 +83,16 @@ turned red, `🔁` someone asked for changes, `⚠️` conflicts, `✅` approved
 ready, `💬` comments or bot reviews, `📥` commits. Each person appears once,
 with their reviews and comments counted; bots add up into one `bots: <n>`.
 
+CI is review-changes' verdict (`post_review.ci_state`): only the checks the
+base branch requires decide `CI rojo`, `CI verde`, and `listo para mergear`,
+each by its latest run that was not cancelled. A check the base does not
+require that failed adds `ℹ️ falla `<check>`, … (no requerido[s])` to the
+PR's line, five at most then `+N más`, and never makes it `❌`.
+
 ```
 📬 Tus PRs
 ✅ <…/pull/2907|funnel#2907> · ana-r aprobó (4 reviews) · eli-r aprobó · cami-r comentó (2 reviews) · bots: 3 · listo para mergear
-✅ <…/pull/3196|purchase#3196> · beto-r aprobó · CI verde · 2 hilos abiertos
+✅ <…/pull/3196|purchase#3196> · beto-r aprobó · CI verde · 2 hilos abiertos · ℹ️ falla `e2e-checkout` (no requerido)
 💬 <…/pull/1490|integrations#1490> · dani-r: 3 comentarios · bots: 1
 🔁 <…/pull/2910|funnel#2910> · angel-r pidió cambios · CI rojo en 9f3e21c
 📥 <…/pull/3188|purchase#3188> · carlos-r subió 2 commits
@@ -101,13 +107,13 @@ replaces `📬 Tus PRs`. One reply: `my-prs`
 Every open PR appears once: `<emoji> <link> · <main state> · <other states> ·
 🆕 · <facts>`. The emoji and main state are the highest-priority state that
 applies. The other states that also apply follow in the same order, each in
-its short form. A PR that moved since `since` ends with `🆕` and the same facts
-it would have had in `📬`.
+its short form, then the `ℹ️` of failed non-required checks. A PR that moved
+since `since` ends with `🆕` and the same facts it would have had in `📬`.
 
 | Order | State | Main | Short form |
 |---|---|---|---|
 | 1 | ready | `🚀 listo para mergear` | never has other states |
-| 2 | red CI | `❌ CI rojo en <head>` | `CI rojo` |
+| 2 | a required check red | `❌ CI rojo en <head>` | `CI rojo` |
 | 3 | conflicts | `⚠️ tiene conflictos con la base` | `conflictos` |
 | 4 | changes requested | `🔁 cambios pedidos por <logins>` | same |
 | 5 | no review yet | `⏳ esperando review` | same |

@@ -90,7 +90,9 @@ reviewed once it is ready. A reply on a thread does not count as a review.
 A round of mine whose `Para aprobar falta` list holds only the CI item
 (`blocked-ci`) does not count as reviewing that head: the gate retries it at
 the same sha while the CI is pending or once it is green, and skips it with
-`CI rojo en <sha>` while it is red.
+`CI rojo en <sha>` while it is red. The CI is review-changes' own verdict:
+only the checks the base requires count, and a cancelled re-run never counts
+as red. My PRs' `❌ CI rojo` and `listo para mergear` read it the same way.
 
 In live mode, a **lock** keeps two overlapping runs off the same PR. Before
 reviewing, a run posts `🔒 revisando … [rr:<owner>/<repo>#<n>@<sha>]` in its

@@ -86,7 +86,7 @@ def pull(number=7, author="colega-uno", draft=False, state="open", merged=False,
             "merged_at": "2026-03-09T12:00:00Z" if merged else None,
             "requested_reviewers": [{"login": r} for r in reviewers],
             "requested_teams": [{"slug": t} for t in teams],
-            "head": {"sha": head}, "html_url": f"https://example.test/pull/{number}",
+            "head": {"sha": head}, "base": {"ref": "main"}, "html_url": f"https://example.test/pull/{number}",
             "created_at": "2026-03-01T15:00:00Z", "updated_at": "2026-03-10T15:30:00Z"}
     data.update(extra)
     return data
@@ -141,14 +141,18 @@ def run(argv, routes, threads=("graphql", [])):
     mod.review_threads = lambda full, number: threads
     buffer = io.StringIO()
     code = 0
+    # post_review's own notes on stderr are noise here; radar's are kept.
+    errors = io.StringIO()
     try:
-        with contextlib.redirect_stdout(buffer):
+        with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(errors):
             try:
                 mod.main(argv)
             except SystemExit as exit_signal:
                 code = exit_signal.code
     finally:
         mod.gh, mod.review_threads = originals
+        sys.stderr.writelines(line for line in errors.getvalue().splitlines(True)
+                              if not line.startswith("post_review:"))
     text = buffer.getvalue()
     try:
         data = json.loads(text)
@@ -691,8 +695,23 @@ MORE_GAPS_BODY = (f"Ronda 1 ({HEAD[:7]}). 1 comentario nuevo, 1 importante.\n\n"
                   "- CI en verde: sigue corriendo `tests`")
 
 
-def ci_routes(checks, statuses=()):
-    return {f"repos/acme/tienda-pagos/commits/{HEAD}/check-runs": {"check_runs": checks},
+NOT_FOUND = RuntimeError("gh: Not Found (HTTP 404)")
+
+
+def required_routes(*contexts):
+    """The base's rulesets and protection. No contexts: neither can be read,
+    so every check gates (review-changes' fallback)."""
+    if not contexts:
+        return {"repos/acme/tienda-pagos/rules/branches/main": NOT_FOUND,
+                "repos/acme/tienda-pagos/branches/main": NOT_FOUND}
+    return {"repos/acme/tienda-pagos/rules/branches/main": [
+                {"type": "required_status_checks", "parameters": {
+                    "required_status_checks": [{"context": c} for c in contexts]}}],
+            "repos/acme/tienda-pagos/branches/main": {"name": "main"}}
+
+
+def ci_routes(checks, statuses=(), required=()):
+    return {**required_routes(*required),f"repos/acme/tienda-pagos/commits/{HEAD}/check-runs": {"check_runs": checks},
             f"repos/acme/tienda-pagos/commits/{HEAD}/status":
                 {"state": "pending", "statuses": list(statuses)}}
 
@@ -737,11 +756,12 @@ def test_gate_uses_latest_review():
 
 
 def my_routes(pr_data, reviews=(), review_comments=(), issue_comments=(),
-              commits=(), checks=None, status=None, timeline=()):
+              commits=(), checks=None, status=None, timeline=(), required=()):
     n = pr_data["number"]
     base = f"repos/acme/tienda-pagos/pulls/{n}"
     sha = pr_data["head"]["sha"]
-    return {"search/issues": mine_search(hit(n, author="yo-ficticio"),
+    return {**required_routes(*required),
+            "search/issues": mine_search(hit(n, author="yo-ficticio"),
                                          hit(99, author="colega-dos")),
             base: pr_data,
             f"{base}/reviews": list(reviews),
@@ -963,6 +983,49 @@ def test_my_prs_ready_to_merge():
     check("pending CI is not ready and is not reported as red",
           data["prs"][0]["ready"] is False and data["prs"][0]["ci"] == "pending"
           and data["prs"][0]["events"]["ci_failed"] is None, data["prs"][0])
+
+
+def test_gate_retries_when_only_a_non_required_check_is_red():
+    waiting = [review("yo-ficticio", commit=HEAD, body=CI_WAIT_BODY)]
+    checks = [{"name": "rubocop", "status": "in_progress", "conclusion": None},
+              {"name": "e2e-opcional", "status": "completed", "conclusion": "failure",
+               "completed_at": "2026-03-10T15:50:00Z"}]
+    data, _ = gate({**gate_routes(pull(), waiting),
+                    **ci_routes(checks, required=("rubocop",))})
+    check("a required check pending and a non-required one red is retried",
+          data["decision"] == "review"
+          and data["reason"] == f"CI pendiente en {HEAD[:7]}", data)
+
+
+def test_my_prs_non_required_red_is_info_not_red():
+    approved = [review("colega-uno", "APPROVED", at="2026-03-10T15:20:00Z")]
+    checks = [{"name": "tests-requeridos", "status": "completed", "conclusion": "success",
+               "completed_at": "2026-03-10T15:50:00Z"},
+              {"name": "e2e-opcional", "status": "completed", "conclusion": "failure",
+               "completed_at": "2026-03-10T15:55:00Z"}]
+    data, _ = my_prs(my_routes(mine(), reviews=approved, checks=checks,
+                               required=("tests-requeridos",)),
+                     threads=("graphql", [{"isResolved": True}]))
+    pr = data["prs"][0]
+    info = "ℹ️ falla `e2e-opcional` (no requerido)"
+    check("only a non-required check red: no ❌, ready, and an ℹ️ fact",
+          pr["ci"] == "success" and pr["events"]["ci_failed"] is None
+          and pr["ready"] is True and "❌" not in pr["digest_line"]
+          and f"listo para mergear · {info}" in pr["digest_line"]
+          and pr["line"] is not None and info in pr["line"]
+          and not pr["line"].startswith("❌"), pr)
+
+
+def test_my_prs_cancelled_rerun_is_not_red():
+    checks = [{"name": "riesgo", "id": 1, "status": "completed", "conclusion": "success",
+               "started_at": "2026-03-10T15:40:00Z", "completed_at": "2026-03-10T15:45:00Z"},
+              {"name": "riesgo", "id": 2, "status": "completed", "conclusion": "cancelled",
+               "started_at": "2026-03-10T15:50:00Z", "completed_at": "2026-03-10T15:51:00Z"}]
+    data, _ = my_prs(my_routes(mine(), checks=checks))
+    pr = data["prs"][0]
+    check("success then a cancelled re-run: CI green, no ❌",
+          pr["ci"] == "success" and pr["events"]["ci_failed"] is None
+          and "❌" not in pr["digest_line"], pr)
 
 
 def test_my_prs_drafts_and_stale():
