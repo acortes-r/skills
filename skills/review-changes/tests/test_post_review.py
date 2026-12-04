@@ -69,7 +69,8 @@ BLOCKED = ("gh: GitHub GraphQL is not available from Claude Code sessions; "
 
 def run(argv, comments=None, reviews=None, sent=None, threads=None,
         graphql="ok", review_threads=None, ccr=None, sub=None, user="ok",
-        heads=None, checks=None, statuses=None, ci="ok", dismiss="ok"):
+        heads=None, checks=None, statuses=None, ci="ok", dismiss="ok",
+        rules=None, branch=None):
     """Run main() with a stubbed gh. Returns everything it printed.
 
     `graphql` is "ok", "blocked" (the cloud-session 403), or "error". `ccr` is
@@ -79,7 +80,9 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
     returns in turn, the last one repeating; by default it is always HEAD.
     `checks` and `statuses` are the CI of the head: check runs and commit
     statuses, none by default; `ci="fails"` makes reading them fail.
-    `dismiss="fails"` makes GitHub reject a dismissal.
+    `dismiss="fails"` makes GitHub reject a dismissal. `rules` and `branch`
+    answer the base's rulesets and classic protection; None makes that read
+    fail, so by default the required checks are unknown and every check gates.
     """
     sent = sent if sent is not None else []
     heads = list(heads or [HEAD])
@@ -113,7 +116,8 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
                         and a not in ("POST", "PUT",
                                       "Accept: application/vnd.github.diff"))
         endpoint, _, query = endpoint.partition("?")
-        if "page=" in query and "page=1" not in query.split("&"):
+        params = dict(pair.partition("=")[::2] for pair in query.split("&") if pair)
+        if params.get("page", "1") != "1":
             return "[]"  # a single page of fixtures
         if "/commits/" in endpoint:
             if ci == "fails":
@@ -123,6 +127,14 @@ def run(argv, comments=None, reviews=None, sent=None, threads=None,
                                    "check_runs": checks or []})
             if endpoint.endswith("/status"):
                 return json.dumps({"state": "success", "statuses": statuses or []})
+        if endpoint == "repos/o/n/rules/branches/main":
+            if rules is None:
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            return json.dumps(rules)
+        if endpoint == "repos/o/n/branches/main":
+            if branch is None:
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            return json.dumps(branch)
         if endpoint.endswith("/dismissals"):
             if dismiss == "fails":
                 raise RuntimeError("gh: Can not dismiss a review on a protected "
@@ -1093,6 +1105,132 @@ def test_unknown_resolution_is_a_gap():
     gaps = gaps_of(sent[0]["body"]) if sent else []
     check("thread resolution unknown is the last gap",
           gaps == ["Estado de los hilos sin verificar"], out)
+
+
+# --- only the base's required checks gate ------------------------------
+
+
+def ruleset(*contexts):
+    return [{"type": "pull_request", "parameters": {}},
+            {"type": "required_status_checks", "parameters": {
+                "required_status_checks": [{"context": c} for c in contexts]}}]
+
+
+def protected(*contexts):
+    return {"name": "main", "protected": True, "protection": {
+        "enabled": True, "required_status_checks": {"contexts": list(contexts)}}}
+
+
+UNPROTECTED = {"name": "main", "protected": False}
+REQUIRED = {"rules": ruleset("tests-required"), "branch": protected("rubocop")}
+
+
+def test_a_red_required_check_withholds_the_approval():
+    sent = []
+    checks = [run_check("tests-required", conclusion="failure"), run_check("rubocop"),
+              run_check("e2e-opcional", conclusion="failure")]
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], checks=checks,
+              sent=sent, **REQUIRED)
+    body = sent[0]["body"] if sent else ""
+    check("a red required check withholds it; the gap names only required ones",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and gaps_of(body) == ["CI en verde: falla `tests-required`"]
+          and "ℹ️ CI: falla `e2e-opcional` (no requeridos)" in body, out)
+
+
+def test_a_pending_required_check_withholds_the_approval():
+    sent = []
+    checks = [run_check("tests-required"),
+              run_check("rubocop", status="in_progress", conclusion=None)]
+    out = run(["--approve"], checks=checks, sent=sent, **REQUIRED)
+    check("a required check still running withholds it",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and gaps_of(sent[0]["body"]) == ["CI en verde: sigue corriendo `rubocop`"], out)
+    sent = []
+    out = run(["--approve"], checks=[run_check("tests-required")], sent=sent, **REQUIRED)
+    check("a required check with no run yet is pending",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and gaps_of(sent[0]["body"]) == ["CI en verde: sigue corriendo `rubocop`"], out)
+
+
+def test_only_non_required_failures_still_approve():
+    sent = []
+    checks = [run_check("tests-required"), run_check("rubocop")] + [
+        run_check(f"e2e-{n}", conclusion="failure") for n in range(7)]
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], checks=checks,
+              sent=sent, **REQUIRED)
+    body = sent[0]["body"] if sent else ""
+    check("non-required failures approve with a capped ℹ️ line",
+          len(sent) == 1 and sent[0]["event"] == "APPROVE"
+          and "ℹ️ CI: falla `e2e-0`, `e2e-1`, `e2e-2`, `e2e-3`, `e2e-4` +2 más "
+              "(no requeridos)" in body
+          and body.endswith("✅ CI requerido en verde · sin hilos abiertos · "
+                            "sin cambios pedidos"), out)
+    sent = []
+    out = run(["--approve"], checks=checks, sent=sent, **REQUIRED)
+    check("the ℹ️ line keeps a body on an approval that had nothing else to say",
+          len(sent) == 1 and "ℹ️ CI" in sent[0].get("body", ""), out)
+
+
+def test_a_base_with_no_required_checks_never_gates():
+    sent = []
+    checks = [run_check("tests", conclusion="failure"),
+              run_check("lint", status="queued", conclusion=None)]
+    out = run(["--approve", "--auto", "--reviewed-sha", HEAD], checks=checks,
+              sent=sent, rules=[], branch=UNPROTECTED)
+    body = sent[0]["body"] if sent else ""
+    check("no required checks: the CI never withholds, ✅ leaves CI out",
+          len(sent) == 1 and sent[0]["event"] == "APPROVE"
+          and body.endswith("\n\n✅ sin hilos abiertos · sin cambios pedidos")
+          and "warning" not in out, out)
+
+
+def test_rulesets_and_classic_protection_combine():
+    for name, answer in (("only rulesets", {"rules": ruleset("tests-required"),
+                                            "branch": None}),
+                         ("only protection", {"rules": None,
+                                              "branch": protected("tests-required")})):
+        sent = []
+        out = run(["--approve"], checks=[run_check("tests-required", conclusion="failure"),
+                                         run_check("rubocop", conclusion="failure")],
+                  sent=sent, **answer)
+        check(f"one readable source is enough ({name})",
+              len(sent) == 1 and gaps_of(sent[0]["body"])
+              == ["CI en verde: falla `tests-required`"] and "warning" not in out, out)
+    sent = []
+    out = run(["--approve"], checks=[run_check("tests-required"),
+                                     run_check("rubocop", conclusion="failure")],
+              sent=sent, **REQUIRED)
+    check("both sources are required together",
+          len(sent) == 1 and gaps_of(sent[0]["body"]) == ["CI en verde: falla `rubocop`"],
+          out)
+
+
+def test_unreadable_required_checks_gate_on_every_check():
+    sent = []
+    out = run(["--approve"], checks=[run_check("e2e-opcional", conclusion="failure")],
+              sent=sent)
+    check("neither source readable: any red check withholds it, with a warning",
+          len(sent) == 1 and sent[0]["event"] == "COMMENT"
+          and gaps_of(sent[0]["body"]) == ["CI en verde: falla `e2e-opcional`"]
+          and "warning: could not read the checks main requires" in out, out)
+
+
+def test_a_cancelled_rerun_does_not_hide_the_finished_run():
+    sent = []
+    runs = [{**run_check("Clasifica el riesgo"), "id": 1,
+             "started_at": "2026-03-10T21:56:00Z"},
+            {**run_check("Clasifica el riesgo", conclusion="cancelled"), "id": 2,
+             "started_at": "2026-03-10T22:01:00Z"}]
+    out = run(["--approve"], checks=runs, sent=sent)
+    check("success at 21:56 then cancelled at 22:01 counts as success",
+          len(sent) == 1 and sent[0]["event"] == "APPROVE", out)
+    sent = []
+    out = run(["--approve"], checks=[{**r, "conclusion": "cancelled"} for r in runs],
+              sent=sent)
+    check("a check whose runs were all cancelled is pending, never red",
+          len(sent) == 1 and gaps_of(sent[0]["body"])
+          == ["CI en verde: sigue corriendo `Clasifica el riesgo`"], out)
 
 
 def main():

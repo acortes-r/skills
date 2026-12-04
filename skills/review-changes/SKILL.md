@@ -5,8 +5,8 @@ license: MIT
 compatibility: Requires git. Pull-request features require an authenticated GitHub CLI (gh 2.40+). Host must provide file-read, grep, and shell tools.
 allowed-tools: Read, Grep, Glob, Bash, Agent
 metadata:
-  version: 0.12.0
-  review_event: COMMENT, or APPROVE when no 🔴 or 🟠 survives at full coverage and nothing on the PR withholds it (open threads, a standing change request, unknown thread resolution, CI red or pending)
+  version: 0.13.0
+  review_event: COMMENT, or APPROVE when no 🔴 or 🟠 survives at full coverage and nothing on the PR withholds it (open threads, a standing change request, unknown thread resolution, a required CI check red or pending)
   never_emits: REQUEST_CHANGES
   approves_only: after an explicit user go, or the skill's own verdict under --auto
   posted_language: es
@@ -74,8 +74,8 @@ the review outcome.
   thread resolution that cannot be read (`resolution: unknown`). The round
   goes out summary-only with those under `pendientes`. The publisher reads
   this itself and refuses `--approve`; `post_review.py blockers` prints it.
-- No approval while the CI of the reviewed commit is red or still running, or
-  cannot be read. The publisher reads it itself under `--approve` and sends the
+- No approval while a check the base branch requires is red or still running
+  on the reviewed commit, or the CI cannot be read. The publisher reads it itself under `--approve` and sends the
   round as `COMMENT` instead, its `Para aprobar falta` list holding the CI
   item (`CI en verde: falla …` or `CI en verde: sigue corriendo …`).
 - Never call `gh pr review --approve`, `--request-changes`, `gh pr merge`, or
@@ -550,8 +550,16 @@ run lists them under `our approvals that would be dismissed`. A dismissal
 GitHub rejects — a protected branch, missing permissions — does not fail the
 run: the output says `approval still standing`.
 
-**CI.** An `--approve` run reads the CI of the reviewed sha. A check that
-failed or has not finished, or a CI it cannot read, withholds the approval: the
+**CI.** An `--approve` run reads the CI of the reviewed sha, each check by its
+latest run that was neither cancelled nor skipped (all runs cancelled:
+pending). Only the checks the base branch requires gate it, read from its
+rulesets and its classic protection together; a required check with no run
+yet is pending, and a base that requires none never gates. A non-required
+check that failed adds `ℹ️ CI: falla … (no requeridos)` to the round and
+approves anyway. When neither source can be read, every check gates, as
+before, and the output carries `warning: could not read the checks <base>
+requires`. A required check that failed or has not finished, or a CI it
+cannot read, withholds the approval: the
 same run sends the round as `COMMENT`, its `Para aprobar falta` list holding
 the one CI item, prints `approval withheld: CI <state>
 (<checks>)`, and exits 0. Nothing else to do: the next run after the CI settles

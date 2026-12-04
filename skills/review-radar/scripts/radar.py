@@ -20,6 +20,7 @@ already picks GraphQL, CCR, or REST. Standard library only.
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import decimal
 import importlib.util
@@ -47,8 +48,6 @@ GRACE = dt.timedelta(minutes=30)
 # Used when the host has no tz database. Merida has no daylight saving time.
 FIXED_OFFSETS = {"America/Merida": -6}
 
-CI_RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
-CI_OK = {"success", "neutral", "skipped"}
 
 
 def fail(message):
@@ -445,6 +444,8 @@ def post_review():
         spec = importlib.util.spec_from_file_location("post_review", POST_REVIEW)
         _post_review = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_post_review)
+        # Its reads go through this module's gh, looked up at call time.
+        _post_review.gh = lambda args, stdin=None: gh(args)
     return _post_review
 
 
@@ -650,7 +651,7 @@ def decide(cfg, ref, source):
     if last == head and waits_for_ci(mine[-1]):
         # A round that held its approval for CI is not done: retry at the same
         # head until the CI finishes. A red CI needs a push or a rerun first.
-        state, _ = ci_state(owner, repo, head, EPOCH)
+        state = ci_state(owner, repo, head, base_ref(pr))["state"]
         if state == "failure":
             return "skip", f"CI rojo en {head[:7]}", summary
         if state == "pending":
@@ -666,9 +667,6 @@ def decide(cfg, ref, source):
     if commits and all(len(c.get("parents") or []) > 1 for c in commits):
         return "skip", "solo merges de la base", summary
     return "review", f"commits nuevos desde {last[:7]}", summary
-
-
-EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
 
 def waits_for_ci(review):
@@ -749,24 +747,22 @@ def new_commits(commits, me, since):
     return [{"author": who, "count": n} for who, n in sorted(counts.items())]
 
 
-def ci_state(owner, repo, sha, since):
-    """(state, failed_since): state is failure|pending|success|none."""
-    checks = (api(f"repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100")
-              or {}).get("check_runs") or []
-    status = api(f"repos/{owner}/{repo}/commits/{sha}/status") or {}
-    statuses = status.get("statuses") or []
-    red = [c for c in checks if c.get("status") == "completed"
-           and c.get("conclusion") in CI_RED]
-    red += [s for s in statuses if s.get("state") in ("failure", "error")]
-    if red:
-        stamps = [c.get("completed_at") or c.get("updated_at") for c in red]
-        return "failure", any(after(stamp, since) for stamp in stamps)
-    waiting = [c for c in checks if c.get("status") != "completed"
-               or c.get("conclusion") not in CI_OK]
-    waiting += [s for s in statuses if s.get("state") == "pending"]
-    if waiting:
-        return "pending", False
-    return ("success" if checks or statuses else "none"), False
+def base_ref(pr):
+    return (pr.get("base") or {}).get("ref") or ""
+
+
+def ci_state(owner, repo, sha, base):
+    """review-changes' CI verdict for `sha` on `base`: only the checks the
+    base requires gate, by their latest run that was not cancelled. Its
+    warnings go to stderr so they never mix with this script's JSON."""
+    with contextlib.redirect_stdout(sys.stderr):
+        return post_review().ci_state(f"{owner}/{repo}", sha, base)
+
+
+def ci_info_fact(names):
+    """`ℹ️ falla `a`, … (no requerido[s])` for checks the base does not require."""
+    shown = post_review().capped([f"`{slack_safe(n)}`" for n in names])
+    return f"ℹ️ falla {shown} (no requerido{'s' if len(names) != 1 else ''})"
 
 
 def latest_verdicts(reviews, me):
@@ -870,13 +866,15 @@ def one_pr(cfg, owner, repo, listed, since, now):
     commits = new_commits(api_pages(f"repos/{full}/pulls/{number}/commits"),
                           me, since)
     head = (pr.get("head") or {}).get("sha") or ""
-    ci, failed_now = ci_state(owner, repo, head, since)
+    report = ci_state(owner, repo, head, base_ref(pr))
+    ci = report["state"]
+    failed_now = ci == "failure" and after(report["failed_at"], since)
     verdicts = latest_verdicts(reviews, me)
     approved = "APPROVED" in verdicts.values()
     blocked = "CHANGES_REQUESTED" in verdicts.values()
     threads = {"open": None, "unverified": 0}
     ready = False
-    if approved and not blocked and ci in ("success", "none"):
+    if approved and not blocked and ci == "success":
         threads = open_threads(full, number)
         ready = threads["open"] == 0 or (threads["open"] is None
                                          and threads["unverified"] == 0)
@@ -890,7 +888,7 @@ def one_pr(cfg, owner, repo, listed, since, now):
                         if state == "CHANGES_REQUESTED")
     out = {**pr_summary(pr, owner, repo),
             "has_events": bool(new_reviews or grouped or commits or failed_now),
-            "events": events, "ci": ci,
+            "events": events, "ci": ci, "ci_info": report["info"],
             "conflicts": pr.get("mergeable_state") == "dirty",
             "approved": approved, "changes_requested": blocked,
             "threads": threads, "ready": ready, "draft": draft,
@@ -971,6 +969,8 @@ def events_line(p):
         facts.append("listo para mergear")
     elif p["approved"]:
         facts += thread_facts(p)
+    if p.get("ci_info"):
+        facts.append(ci_info_fact(p["ci_info"]))
     if events["ci_failed"]:
         emoji = "❌"
     elif any(e["state"] == "CHANGES_REQUESTED" for e in people):
@@ -1032,6 +1032,8 @@ def digest_line(p):
     facts when it moved since `since`."""
     status = p["status"]
     parts = [f"{status['emoji']} {p['link']}", status["text"], *status["also"]]
+    if p.get("ci_info"):
+        parts.append(ci_info_fact(p["ci_info"]))
     facts = event_facts(p["events"]) if p["has_events"] else []
     if status["key"] == "ci_failed" and p["events"]["ci_failed"]:
         facts = [f for f in facts if not f.startswith("CI rojo en ")]

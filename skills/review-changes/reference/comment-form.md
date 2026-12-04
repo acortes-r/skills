@@ -179,13 +179,20 @@ Pendientes:
   outdated); `Cambios pedidos por @<login> sin atender`; `Estado de los hilos
   sin verificar`. The checks and the threads list five at most, then
   `+N más`. The publisher builds it from the same reads that decide an
-  approval (`blockers`, the CI of the sha). A round held back only by 🔵
-  suggestions has no such list.
+  approval (`blockers`, the CI of the sha); the CI item names only the checks
+  the base requires. A round held back only by 🔵 suggestions has no such
+  list.
+- `ℹ️ CI: falla `a`, … (no requeridos)` goes before the closing line of any
+  round where a check the base does not require failed; five at most, then
+  `+N más`.
 
 ## Approve body
 
-An approval carries the same round body, ending `✅ CI en verde · sin hilos
-abiertos · sin cambios pedidos`. With nothing new, nothing resolved and no
+An approval carries the same round body, ending `✅ CI requerido en verde · sin
+hilos abiertos · sin cambios pedidos`; `✅ sin hilos abiertos · sin cambios
+pedidos` when the base requires no check, and `✅ CI en verde · …` when the
+required checks could not be read. A failed non-required check keeps a body
+on an approval that would otherwise go in bare. With nothing new, nothing resolved and no
 notes, it goes in bare (no body at all) except under `--auto`: the green check
 already says the code was reviewed.
 
